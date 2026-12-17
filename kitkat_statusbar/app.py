@@ -202,6 +202,7 @@ class KitKatBar:
             self.bar.connect("destroy", self._close_language)
         self.row.pack_end(self.network_label, False, False, 0)
         self.shade_progress = 0.0
+        self.shade_geometry_timer = 0
         self.slide_timer = 0
         self.flip_timer = 0
         self.panel_height = 1
@@ -225,6 +226,7 @@ class KitKatBar:
         self._layer(self.shade, GtkLayerShell.Layer.OVERLAY, exclusive=False)
         GtkLayerShell.set_anchor(self.shade, GtkLayerShell.Edge.BOTTOM, True)
         self.shade.connect("key-press-event", self._shade_key)
+        self.shade.connect("map", lambda *_: self._place_panel())
         self._build_shade()
         self._build_navbar()
         self.shade.connect("hide", self._stop_animations)
@@ -1491,15 +1493,35 @@ class KitKatBar:
             if pulling:
                 self._hide_shade()
 
+    def _cancel_geometry_check(self) -> None:
+        if self.shade_geometry_timer:
+            GLib.source_remove(self.shade_geometry_timer)
+            self.shade_geometry_timer = 0
+
+    def _check_shade_geometry(self) -> bool:
+        self.shade_geometry_timer = 0
+        if self.shown and self.shade.get_mapped():
+            allocation = self.shade.get_allocation()
+            if allocation.width < 100 or allocation.height < 100:
+                logging.getLogger(__name__).warning(
+                    "Closing stuck shade: mapped allocation still %dx%d",
+                    allocation.width, allocation.height)
+                self._hide_shade()
+        return GLib.SOURCE_REMOVE
+
     def _place_panel(self) -> None:
         display = self.bar.get_display()
-        if self.shade.get_mapped():
-            # The shade surface always spans the current output, so its
-            # allocation is fresher than GDK's cached monitor geometry after
-            # an output rotation.
-            allocation = self.shade.get_allocation()
-            geom_w, geom_h = max(1, allocation.width), max(1, allocation.height)
+        allocation = self.shade.get_allocation() if self.shade.get_mapped() else None
+        if allocation is not None and allocation.width >= 100 and allocation.height >= 100:
+            # The mapped surface tracks rotation before GDK's monitor cache.
+            self._cancel_geometry_check()
+            geom_w, geom_h = allocation.width, allocation.height
         else:
+            # GTK can map a 200x1 placeholder. Don't size the panel from it
+            # or let repeated drag updates postpone recovery indefinitely.
+            if allocation is not None and self.shown and not self.shade_geometry_timer:
+                delay = self.config.get("refresh", {}).get("status_ms", 1000)
+                self.shade_geometry_timer = GLib.timeout_add(delay, self._check_shade_geometry)
             window = self.bar.get_window()
             monitor = display.get_monitor_at_window(window) if window is not None else None
             candidates = [monitor, display.get_primary_monitor(), display.get_monitor(0)]
@@ -1724,6 +1746,7 @@ class KitKatBar:
             self.pages.queue_draw()
 
     def _stop_animations(self, _widget: Gtk.Widget) -> None:
+        self._cancel_geometry_check()
         self._reset_inputs()
         self._dismiss_slider()
         if self.slide_timer:
