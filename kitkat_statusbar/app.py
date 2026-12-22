@@ -1183,6 +1183,16 @@ class KitKatBar:
             button.connect("destroy", self._stop_nav_tap)
 
             def clicked(button, command=command):
+                # Let GTK match the press and release. A grab can deliver a
+                # release to a button that is no longer under the finger.
+                event = Gtk.get_current_event()
+                if event is not None and event.type == Gdk.EventType.TOUCH_END:
+                    x, y = event.get_root_coords()[-2:]
+                    ox, oy = self.navbar.get_window().get_origin()[-2:]
+                    rect = button.get_allocation()
+                    if not (0 <= x - ox - rect.x < rect.width and
+                            0 <= y - oy - rect.y < rect.height):
+                        return
                 self._animate_nav_tap(button)
                 self._run_action(button, command)
                 button.set_state_flags(Gtk.StateFlags.NORMAL, True)
