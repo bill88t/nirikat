@@ -35,6 +35,7 @@ from .interactions import is_pull_down, is_pull_up, should_sync_volume_readback
 from .niri_events import NiriFullscreenMonitor
 from .notifications import Notification, NotificationDaemon, notification_gicons
 from .radios import BLUETOOTH_QUERY, NETWORK_QUERY, bluetooth_state, network_radio_states, run_radio
+from .shade_control import serve_shade
 from .ticker import NotificationTicker
 from .tray import StatusNotifierTray
 
@@ -194,7 +195,6 @@ class KitKatBar:
             self._update_tray_separators()
             self.row.pack_end(tray_group, False, False, 0)
         self.language_label = None
-        self._language_pending = False
         if config["features"].get("keyboard_layout", True) and os.environ.get("NIRI_SOCKET"):
             self.language_label = self._label("")
             self.language_label.set_no_show_all(True)
@@ -241,6 +241,7 @@ class KitKatBar:
         self._bar_output_name = None
         self.fs_monitor = NiriFullscreenMonitor(
             self._set_fullscreen_hidden, self._set_empty_workspace, self._bar_output,
+            self._language_readback if self.language_label is not None else None,
         )
         self.bar.connect("map-event", self._bar_mapped)
         self.bar.connect("destroy", self._stop_fullscreen_monitor)
@@ -252,31 +253,17 @@ class KitKatBar:
         logging.getLogger(__name__).debug("initial status refresh returned; installing refresh timer")
         refresh_id = GLib.timeout_add(config.get("refresh", {}).get("status_ms", 1000), self._refresh)
         self.bar.connect("destroy", lambda _bar: GLib.source_remove(refresh_id))
+        owner = serve_shade(self._toggle_shade)
+        self.bar.connect("destroy", lambda _bar: Gio.bus_unown_name(owner))
 
     def _update_tray_separators(self) -> None:
         for separator in getattr(self, "tray_separators", []):
             separator.set_visible(self.tray.get_children() != [])
 
-    def _refresh_language(self) -> None:
-        if self.language_label is not None and not self._language_pending:
-            self._language_pending = True
-            run_radio(("niri", "msg", "--json", "keyboard-layouts"), self._language_readback)
-
-    def _language_readback(self, output: str | None) -> None:
-        self._language_pending = False
+    def _language_readback(self, name: str) -> None:
         if self.language_label is None:
             return
-        label = ""
-        if output:
-            try:
-                layouts = json.loads(output)
-                name = layouts["names"][layouts["current_idx"]]
-                if "English" in name:
-                    label = "EN"
-                elif "Greek" in name:
-                    label = "GR"
-            except (ValueError, KeyError, TypeError, IndexError):
-                pass
+        label = "EN" if "English" in name else "GR" if "Greek" in name else ""
         self.language_label.set_text(label)
         self.language_label.set_visible(bool(label))
         self.network_label.set_margin_end(3 if label else 0)
@@ -1285,19 +1272,22 @@ class KitKatBar:
         logger.debug("status refresh started (shade_shown=%s)", self.shown)
         now = datetime.now()
         self.clock_label.set_text(now.strftime("%H:%M"))
-        self._refresh_language()
-        self.time_label.set_text(now.strftime("%H:%M"))
-        self.date_label.set_text(now.strftime("%A\n%d %B %Y").upper())
-        interface, down, up = _network_bytes()
-        rates = self.sampler.update(down, up, time.monotonic(), interface)
+        if self.shown:
+            self.time_label.set_text(self.clock_label.get_text())
+            self.date_label.set_text(now.strftime("%A\n%d %B %Y").upper())
         features = self.config.get("features", {})
         selected = self.config["quick_settings"]["tiles"]
-        self.network_label.set_visible(features.get("network_speed", True))
         if features.get("network_speed", True):
-            idle_limit = features.get("network_idle_bps", 1024)
-            self.network_label.set_visible(max(rates) >= idle_limit)
-            self.network_label.set_text(format_rate(*rates))
-        battery = _battery_state() if features.get("battery", True) or "battery" in selected else None
+            interface, down, up = _network_bytes()
+            rates = self.sampler.update(down, up, time.monotonic(), interface)
+            active = max(rates) >= features.get("network_idle_bps", 1024)
+            self.network_label.set_visible(active)
+            if active:
+                self.network_label.set_text(format_rate(*rates))
+        else:
+            self.network_label.hide()
+        settings = self.shown and self.pages.get_visible_child_name() == "settings"
+        battery = _battery_state() if features.get("battery", True) or (settings and "battery" in selected) else None
         self.battery_icon.set_visible(battery is not None and features.get("battery", True))
         if battery is not None and battery != self.battery_readout:
             level, charging = battery
@@ -1305,6 +1295,9 @@ class KitKatBar:
             self.battery_icon.set_from_pixbuf(glyph.scale_simple(10, 15, GdkPixbuf.InterpType.BILINEAR))
             self.battery_icon.set_tooltip_text(f"{level}%" + (" · Charging" if charging else ""))
             self.battery_readout = battery
+        if not settings:
+            self.previous_cpu = None
+            return True
         self.battery_tile.set_text(f"Battery\n{battery[0]}%" if battery else "Battery\nUnavailable")
         if hasattr(self, "tile_battery_icon"):
             level = battery[0] if battery else 0
@@ -1313,16 +1306,14 @@ class KitKatBar:
             self.tile_battery_icon.set_from_icon_name(f"battery-{name}{suffix}-symbolic", Gtk.IconSize.DIALOG)
 
         if "cpu" in selected:
-            self.cpu_tile.set_text(f"CPU\n{self._cpu_percent()}%")
+            cpu = self._cpu_percent()
+            self.cpu_tile.set_text(f"CPU\n{cpu}%" if cpu is not None else "CPU\n…")
         if "memory" in selected:
             self.ram_tile.set_text(_memory_text().replace("RAM  ", "RAM\n", 1))
         if "vram" in selected:
             self.vram_tile.set_text(self._vram_text().replace("VRAM ", "VRAM\n", 1))
-        if not self.shown:
-            return True
-        if self.pages.get_visible_child_name() == "settings":
-            self._refresh_radios()
-            self._refresh_custom_tiles()
+        self._refresh_radios()
+        self._refresh_custom_tiles()
         if "volume" in selected:
             self._refresh_audio()
         brightness = _brightness() if "brightness" in selected else None
@@ -1333,15 +1324,16 @@ class KitKatBar:
             self._caption(self.brightness_tile, f"Brightness\n{brightness}%")
         return True
 
-    def _cpu_percent(self) -> int:
+    def _cpu_percent(self) -> int | None:
         try:
-            values = [int(value) for value in Path("/proc/stat").read_text(encoding="ascii").splitlines()[0].split()[1:]]
+            with Path("/proc/stat").open(encoding="ascii") as stats:
+                values = [int(value) for value in stats.readline().split()[1:]]
             idle = values[3] + values[4]
             total = sum(values)
             previous = self.previous_cpu
             self.previous_cpu = (total, idle)
             if previous is None:
-                return 0
+                return None
             dt, di = total - previous[0], idle - previous[1]
             return round(100 * (dt - di) / dt) if dt > 0 else 0
         except (OSError, ValueError, IndexError):
@@ -1659,8 +1651,7 @@ class KitKatBar:
         self.clear_button.set_visible(not is_settings)
         self.mode_icon.queue_draw()
         self.mode_button.set_tooltip_text("Notifications" if is_settings else "Quick Settings")
-        if is_settings:
-            self._refresh_radios()
+        GLib.idle_add(self._refresh_shade_once)
 
     @staticmethod
     def _draw_grip(widget: Gtk.DrawingArea, ctx: cairo.Context) -> bool:
@@ -1760,6 +1751,22 @@ class KitKatBar:
             if row.closing:
                 row.destroy()
 
+    def _toggle_shade(self, page: str) -> bool:
+        side = "left" if page == "notifications" else "right"
+        if not self.shown:
+            self._show_shade(page, side=side)
+        else:
+            self._stop_flip()
+            if self.pages.get_visible_child_name() == page:
+                self._hide_shade()
+            else:
+                self._dismiss_slider()
+                self._panel_side = side
+                self._panel_position = None
+                self._set_page(page)
+                self._slide_to(1)
+        return GLib.SOURCE_REMOVE
+
     def _show_shade(self, page: str = "notifications", animate: bool = True, side: str | None = None) -> None:
         self.shown = True
         self._stop_ticker()
@@ -1769,7 +1776,6 @@ class KitKatBar:
         self._set_shade_progress(0)
         self.shade.show_all()
         self._set_page(page)
-        GLib.idle_add(self._refresh_shade_once)
         if animate:
             self._slide_to(1)
 

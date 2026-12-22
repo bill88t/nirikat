@@ -19,6 +19,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango
 from .config import load_config
 from .notifications import request_dismiss_all
 from .power_menu import PowerMenu
+from .shade_control import request_shade
 
 
 _COLUMNS = 4
@@ -363,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dmenu", action="store_true", help="pick one line of input")
     mode.add_argument("--power-menu", action="store_true", help="open the power menu")
+    mode.add_argument("--notifications", action="store_true", help="toggle the notification shade")
+    mode.add_argument("--tray", action="store_true", help="toggle the Quick Settings tray")
     mode.add_argument("--dismiss-notifications", action="store_true", help="dismiss the bar's current notifications")
     parser.add_argument("--compact", action="store_true", help="show a centered, non-fullscreen picker")
     parser.add_argument("--toggle", action="store_true", help="close an already open toggleable picker")
@@ -373,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dmenu and (args.compact or args.toggle or args.with_nth is not None
                            or args.select is not None or args.prompt is not None):
         parser.error("--compact, --toggle, --with-nth, --select and --prompt require --dmenu")
+    if args.notifications or args.tray:
+        return request_shade(args.tray)
     if args.dismiss_notifications:
         return request_dismiss_all()
     try:

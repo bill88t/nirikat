@@ -39,7 +39,9 @@ _SIZE_SLACK = 1.0
 class NiriFullscreenMonitor:
     """Calls back with True/False as the focused window becomes fullscreen."""
 
-    def __init__(self, callback, empty_callback=None, output_callback=None) -> None:
+    def __init__(self, callback, empty_callback=None, output_callback=None, layout_callback=None) -> None:
+        self._layout_callback = layout_callback
+        self._layout_names = []
         self._callback = callback
         self._empty_callback = empty_callback
         self._output_callback = output_callback
@@ -144,6 +146,14 @@ class NiriFullscreenMonitor:
 
     def _apply_event(self, message: dict) -> None:
         (name, payload), = message.items()
+        if name in {"KeyboardLayoutsChanged", "KeyboardLayoutSwitched"}:
+            if self._layout_callback:
+                if name == "KeyboardLayoutsChanged":
+                    payload = payload["keyboard_layouts"]
+                    self._layout_names = payload["names"]
+                index = payload["current_idx"]
+                self._layout_callback(self._layout_names[index] if 0 <= index < len(self._layout_names) else "")
+            return
         changed = True
         if name == "WorkspacesChanged":
             self.workspaces = {ws["id"]: ws for ws in payload["workspaces"]}

@@ -20,6 +20,8 @@ The bar reads battery state and network counters from Linux sysfs/procfs. CPU an
 | `nirikat-launcher` | `python -m kitkat_statusbar.launcher` | Fullscreen application drawer |
 | `nirikat-launcher --dmenu` | `python -m kitkat_statusbar.launcher --dmenu` | Pick a line of text from stdin |
 | `nirikat-launcher --power-menu` | `python -m kitkat_statusbar.launcher --power-menu` | Open the power menu |
+| `nirikat-launcher --notifications` | `python -m kitkat_statusbar.launcher --notifications` | Toggle Notifications on the left |
+| `nirikat-launcher --tray` | `python -m kitkat_statusbar.launcher --tray` | Toggle Quick Settings on the right |
 | `nirikat-launcher --dismiss-notifications` | `python -m kitkat_statusbar.launcher --dismiss-notifications` | Dismiss notifications currently held by the bar |
 
 Both commands accept `--config /path/to/config.toml`. The `nirikat` package replaces `kitkat-statusbar` and retains `/etc/kitkat-statusbar/config.toml` as the system config path and `kitkat-statusbar` as a compatibility command. Back up any changes to the system TOML before switching packages; if pacman leaves a `.pacsave`, recover those changes from it.
