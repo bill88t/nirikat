@@ -114,7 +114,7 @@ Migration: replace the old `owner`, `wifi`, `bluetooth`, and `airplane` booleans
 
 `shade.interaction_timeout_ms = 5000` sets the maximum lifetime of a press/drag (may be reduced, not increased beyond five seconds). Movement does not extend it. Expired button releases, long presses, slider input, and notification swipes cannot execute their old action. An unfinished shade drag is closed and its state cleared when its deadline expires, including if its settling animation has not reached open/closed yet. A normally completed opening does **not** auto-close after five seconds. Hiding the shade clears outstanding input state and popups.
 
-Muting stays in the existing Volume popup. The Volume tile reports Muted and uses the muted icon when appropriate; the popup button changes between MUTE and UNMUTE. State is read back immediately after toggling and during the normal refresh, so external mute changes are reflected too.
+When the default output is muted, a muted speaker appears immediately left of the battery. Set `volume = false` under `[features]` to hide the indicator without removing the Volume tile. The bar listens for changes with `pactl subscribe` when available and otherwise checks `wpctl` on the status timer. The Volume popup still provides MUTE and UNMUTE.
 
 ## Miscellaneous
 

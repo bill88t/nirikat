@@ -48,12 +48,6 @@ def _run(argv: list[str], timeout: float = 1.0) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _brightness() -> int | None:
-    info = _run(["brightnessctl", "--class=backlight", "--machine-readable"])
-    match = re.search(r"^.+,backlight,\d+,(\d+)%,\d+$", info, re.MULTILINE)
-    return int(match.group(1)) if match else None
-
-
 def _network_bytes() -> tuple[str | None, int, int]:
     try:
         with Path("/proc/net/route").open(encoding="ascii") as route_file:
@@ -140,8 +134,13 @@ class KitKatBar:
         self._custom_tiles = []
         self._swipe_resets = {}
         self.audio_muted = False
+        self._audio_pending = self._audio_dirty = self._brightness_pending = False
+        self._audio_monitor = None
+        self._audio_closed = False
 
         self.bar = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        # A short pull can start and finish between two compositor frames.
+        self.bar.connect("realize", lambda bar: bar.get_window().set_event_compression(False))
         visual = self.bar.get_screen().get_rgba_visual()
         if visual is not None:
             self.bar.set_visual(visual)
@@ -176,8 +175,13 @@ class KitKatBar:
         self.clock_label = self._label("")
         self.row.pack_end(self.clock_label, False, False, 0)
         self.row.pack_end(self.battery_icon, False, False, 0)
+        self.mute_icon = Gtk.Image.new_from_icon_name("audio-volume-muted-symbolic", Gtk.IconSize.MENU)
+        self.mute_icon.set_pixel_size(15)
+        self.mute_icon.set_tooltip_text("Audio muted")
+        self.mute_icon.set_no_show_all(True)
+        self.row.pack_end(self.mute_icon, False, False, 0)
         if config["features"]["tray"]:
-            # Tray sits to the left of the battery, framed
+            # Tray sits to the left of the status icons, framed
             # by separators; the separators hide while the tray is empty.
             tray = StatusNotifierTray()
             self.tray = tray
@@ -249,6 +253,9 @@ class KitKatBar:
 
         self.bar.show_all()
         self.shade.hide()
+        self.bar.connect("destroy", self._stop_audio_monitor)
+        if config["features"].get("volume", True):
+            self._watch_audio()
         self._refresh()
         logging.getLogger(__name__).debug("initial status refresh returned; installing refresh timer")
         refresh_id = GLib.timeout_add(config.get("refresh", {}).get("status_ms", 1000), self._refresh)
@@ -1287,6 +1294,9 @@ class KitKatBar:
         else:
             self.network_label.hide()
         settings = self.shown and self.pages.get_visible_child_name() == "settings"
+        if ((features.get("volume", True) and self._audio_monitor is None)
+                or (settings and "volume" in selected)):
+            self._refresh_audio()
         battery = _battery_state() if features.get("battery", True) or (settings and "battery" in selected) else None
         self.battery_icon.set_visible(battery is not None and features.get("battery", True))
         if battery is not None and battery != self.battery_readout:
@@ -1314,15 +1324,22 @@ class KitKatBar:
             self.vram_tile.set_text(self._vram_text().replace("VRAM ", "VRAM\n", 1))
         self._refresh_radios()
         self._refresh_custom_tiles()
-        if "volume" in selected:
-            self._refresh_audio()
-        brightness = _brightness() if "brightness" in selected else None
+        if "brightness" in selected and not self._brightness_pending:
+            self._brightness_pending = True
+            run_radio(("brightnessctl", "--class=backlight", "--machine-readable"), self._brightness_readback)
+        return True
+
+    def _brightness_readback(self, output: str | None) -> None:
+        self._brightness_pending = False
+        if not self.shown or self.pages.get_visible_child_name() != "settings":
+            return
+        match = re.search(r"^.+,backlight,\d+,(\d+)%,\d+$", output or "", re.MULTILINE)
+        brightness = int(match.group(1)) if match else None
         self.brightness_tile.set_sensitive(brightness is not None)
         if brightness is not None and not self.brightness_popover.get_visible():
             with self.brightness_scale.handler_block(self.brightness_write):
                 self.brightness_scale.set_value(brightness)
             self._caption(self.brightness_tile, f"Brightness\n{brightness}%")
-        return True
 
     def _cpu_percent(self) -> int | None:
         try:
@@ -1351,21 +1368,66 @@ class KitKatBar:
                 continue
         return "VRAM n/a"
 
-    @staticmethod
-    def _audio_state() -> tuple[float, bool] | None:
-        output = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
-        match = re.search(r"Volume:\s*([0-9.]+)", output)
-        return (min(1.5, float(match.group(1))), "[MUTED]" in output) if match else None
+    def _watch_audio(self) -> None:
+        # Use Pulse events only as wakeups; wpctl remains the source of truth.
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+        launcher.setenv("LC_ALL", "C", True)
+        try:
+            self._audio_monitor = launcher.spawnv(("pactl", "subscribe"))
+        except GLib.Error:
+            return  # Fall back to the status timer on PipeWire-only systems.
+        stream = Gio.DataInputStream.new(self._audio_monitor.get_stdout_pipe())
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._audio_event)
+        self._refresh_audio()
 
-    def _refresh_audio(self) -> None:
-        state = self._audio_state()
-        for tile in (self.volume_tile, self.mute_button):
-            tile.set_sensitive(state is not None)
-        if state is None:
-            self._caption(self.volume_tile, "Volume\nUnavailable")
-
+    def _audio_event(self, stream, result) -> None:
+        try:
+            line, _ = stream.read_line_finish_utf8(result)
+        except GLib.Error:
+            line = None
+        if self._audio_closed:
             return
-        volume, self.audio_muted = state
+        if not line:
+            self._audio_monitor.force_exit()
+            self._audio_monitor = None
+            return
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._audio_event)
+        if " on sink " in line or " on server " in line:
+            self._refresh_audio(changed=True)
+
+    def _stop_audio_monitor(self, _bar) -> None:
+        self._audio_closed = True
+        if self._audio_monitor is not None:
+            self._audio_monitor.force_exit()
+            self._audio_monitor = None
+
+    def _refresh_audio(self, changed: bool = False) -> None:
+        if self._audio_pending:
+            self._audio_dirty |= changed
+            return
+        self._audio_pending = True
+        run_radio(("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"), self._audio_readback)
+
+    def _audio_readback(self, output: str | None) -> None:
+        self._audio_pending = False
+        if self._audio_closed:
+            return
+        if self._audio_dirty:
+            self._audio_dirty = False
+            self._refresh_audio()
+            return
+        match = re.search(r"Volume:\s*(\d+(?:\.\d+)?)", output or "")
+        self.audio_muted = match is not None and "[MUTED]" in output
+        self.mute_icon.set_visible(self.audio_muted and self.config["features"].get("volume", True))
+        if (not self.shown or self.pages.get_visible_child_name() != "settings"
+                or "volume" not in self.config["quick_settings"]["tiles"]):
+            return
+        for tile in (self.volume_tile, self.mute_button):
+            tile.set_sensitive(match is not None)
+        if match is None:
+            self._caption(self.volume_tile, "Volume\nUnavailable")
+            return
+        volume = min(1.5, float(match.group(1)))
         if should_sync_volume_readback(volume, self.volume_adjusting):
             with self.volume_scale.handler_block(self.volume_write):
                 self.volume_scale.set_value(volume)
@@ -1402,7 +1464,7 @@ class KitKatBar:
 
     def _toggle_mute(self, _button: Gtk.Button) -> None:
         _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-        self._refresh_audio()
+        self._refresh_audio(changed=True)
         if self.active_popup is not None:
             self._reset_slider_timer()
 
@@ -1462,7 +1524,7 @@ class KitKatBar:
             self._show_shade(self._pull_page, animate=False, side=self._pending_side)
         self._set_shade_progress(offset_y / self.panel_height)
 
-    def _drag_end(self, gesture: Gtk.GestureDrag, _x: float, y: float) -> None:
+    def _drag_end(self, gesture: Gtk.GestureDrag, x: float, y: float) -> None:
         if getattr(self, "_pull_gesture", None) is not gesture:
             return
         valid = gesture.allowed and self._input_valid(gesture)
@@ -1470,8 +1532,14 @@ class KitKatBar:
         gesture.allowed = False
         self._pull_gesture = None
         self._pulling = False
+        options = self.config.get("shade", {})
+        commit = y >= options.get("commit_distance", 36)
         if valid and pulling:
-            self._slide_to(1 if y >= self.config.get("shade", {}).get("commit_distance", 36) else 0)
+            self._slide_to(1 if commit else 0)
+        elif (valid and not self.shown and commit and y > abs(x)
+              and is_pull_down(y, options.get("swipe_threshold", 12))):
+            # The release may be the first sample past the threshold.
+            self._show_shade(self._pull_page, side=self._pending_side)
         else:
             self._end_input(gesture)
 
