@@ -151,7 +151,7 @@ class NiriFullscreenMonitor:
                 if name == "KeyboardLayoutsChanged":
                     payload = payload["keyboard_layouts"]
                     self._layout_names = payload["names"]
-                index = payload["current_idx"]
+                index = payload["current_idx"] if name == "KeyboardLayoutsChanged" else payload["idx"]
                 self._layout_callback(self._layout_names[index] if 0 <= index < len(self._layout_names) else "")
             return
         changed = True
