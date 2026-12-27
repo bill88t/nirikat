@@ -73,16 +73,16 @@ tap_animation_ms = 300
 menu_command = ["~/git/dotfiles/special_fuzzel"]
 
 [[navigation.buttons]]
-label = "◀"
-command = ["niri", "msg", "action", "focus-column-left"]
-
-[[navigation.buttons]]
 label = "▲"
 command = ["niri", "msg", "action", "focus-window-up"]
 
 [[navigation.buttons]]
 label = "▼"
 command = ["niri", "msg", "action", "focus-window-down"]
+
+[[navigation.buttons]]
+label = "◀"
+command = ["niri", "msg", "action", "focus-column-left"]
 
 [[navigation.buttons]]
 label = "▶"
@@ -99,3 +99,24 @@ command = ["niri", "msg", "action", "switch-preset-column-width"]
 [[navigation.buttons]]
 label = "▣"
 command = ["niri", "msg", "action", "toggle-overview"]
+
+[keyboard]
+height = 300
+landscape_height = 230
+max_height_percent = 45
+layouts = ["en", "el"]
+font = "Roboto"
+font_size = 24
+key_gap = 4
+background = "#000000"
+key_background = "#222222"
+modifier_background = "#161616"
+foreground = "#ffffff"
+secondary = "#aaaaaa"
+accent = "#33b5e5"
+key_preview = false
+long_press_ms = 400
+repeat_delay_ms = 450
+repeat_interval_ms = 50
+double_tap_ms = 300
+terminal_row = false

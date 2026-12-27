@@ -115,9 +115,120 @@ def _memory_text() -> str:
         return "RAM  unavailable"
 
 
+class KeyboardChild:
+    """Serialize navbar sessions: release the input method before starting another."""
+
+    def __init__(self, config_path: Path | None) -> None:
+        self.argv = ["nirikat-keyboard"]
+        if config_path is not None:
+            self.argv.extend(["--config", str(config_path)])
+        self.child = None
+        self.enabled = self.stopping = self.writing = False
+        self.pending = False
+        self.exited = False
+        self.restart_after_stop = False
+        self.retry_available = False
+        self.generation = 0
+
+    def enable(self, *_args) -> None:
+        if not self.enabled:
+            self.retry_available = True
+        self.enabled = True
+        if self.child is not None:
+            if self.stopping:
+                self.restart_after_stop = True
+            return
+        try:
+            self.child = Gio.Subprocess.new(self.argv, Gio.SubprocessFlags.STDIN_PIPE)
+        except GLib.Error as error:
+            logging.critical("Cannot start keyboard: %s", error)
+            return
+        self.child.wait_async(None, self._exited)
+        self._flush()
+
+    def disable(self, *_args) -> None:
+        self.enabled = self.pending = False
+        self.generation += 1
+        self.restart_after_stop = self.retry_available = False
+        self._stop()
+
+    def _stop(self) -> None:
+        if self.child is not None and not self.stopping:
+            self.stopping = True
+            if not self.writing:
+                self.child.get_stdin_pipe().close_async(GLib.PRIORITY_DEFAULT, None, None)
+
+            def timeout(child):
+                if child is self.child:
+                    child.force_exit()
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add_seconds(2, timeout, self.child)
+
+    def _exited(self, child, result) -> None:
+        child.wait_finish(result)
+        self.exited = True
+        # A failed write must be accounted for before deciding whether to restart.
+        if not self.writing:
+            self._finish_exit()
+
+    def _finish_exit(self) -> None:
+        restart = self.enabled and (self.restart_after_stop or self.retry_available)
+        # A new navbar session gets its own retry; an automatic retry consumes it.
+        if restart and not self.restart_after_stop:
+            self.retry_available = False
+        self.child = None
+        self.stopping = self.writing = self.exited = False
+        self.restart_after_stop = False
+        if restart:
+            self.enable()
+
+    def toggle(self) -> None:
+        if not self.enabled:
+            return
+        self.pending = not self.pending
+        self.retry_available = True
+        if self.child is None:
+            self.enable()
+        else:
+            self._flush()
+
+    def _flush(self) -> None:
+        if self.stopping or self.writing or not self.pending:
+            return
+        self.pending = False
+        self.writing = True
+        stream = self.child.get_stdin_pipe()
+        stream.write_bytes_async(GLib.Bytes.new(b"toggle\n"), GLib.PRIORITY_DEFAULT, None,
+                                 self._written, (self.child, self.generation))
+
+    def _written(self, stream, result, context) -> None:
+        child, generation = context
+        try:
+            written = stream.write_bytes_finish(result)
+        except GLib.Error as error:
+            written = 0
+            logging.error("Keyboard pipe failed: %s", error)
+        if child is self.child:
+            if written != len(b"toggle\n"):
+                # Disable invalidates writes from the previous navbar session.
+                if self.enabled and generation == self.generation:
+                    self.pending = not self.pending
+                if not self.exited:
+                    self._stop()
+            self.writing = False
+            if self.exited:
+                self._finish_exit()
+            elif self.stopping:
+                stream.close_async(GLib.PRIORITY_DEFAULT, None, None)
+            else:
+                self._flush()
+
+
 class KitKatBar:
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, config_path: Path | None = None) -> None:
         self.config = config
+        self.keyboard = KeyboardChild(config_path)
         logging.getLogger(__name__).debug("constructing status bar; features=%s", config.get("features", {}))
         self.sampler = NetworkRateSampler()
         self.previous_cpu: tuple[int, int] | None = None
@@ -1143,6 +1254,8 @@ class KitKatBar:
         self.navbar.set_skip_taskbar_hint(True)
         self.navbar.set_skip_pager_hint(True)
         self.navbar.set_name("kitkat-nav-bar")
+        self.navbar.connect("map", self.keyboard.enable)
+        self.navbar.connect("unmap", self.keyboard.disable)
         GtkLayerShell.init_for_window(self.navbar)
         GtkLayerShell.set_layer(self.navbar, GtkLayerShell.Layer.OVERLAY)
         GtkLayerShell.set_keyboard_mode(self.navbar, GtkLayerShell.KeyboardMode.NONE)
@@ -1168,14 +1281,19 @@ class KitKatBar:
         items = []
         if menu_command := options["menu_command"]:
             items.append({"label": "○", "command": menu_command, "tooltip": "Open menu"})
+        keyboard = {"label": "⌨", "tooltip": "Toggle keyboard"}
+        items.append(keyboard)
         items.extend(options.get("buttons", []))
         for item in items:
             command = item.get("command", [])
-            if not isinstance(command, list) or not command or not all(isinstance(part, str) for part in command):
+            if item is keyboard:
+                command = None
+            elif not isinstance(command, list) or not command or not all(isinstance(part, str) for part in command):
                 continue
+            else:
+                command = [os.path.expanduser(command[0]), *command[1:]]
             button = Gtk.Button(label=str(item.get("label", "?")))
-            button.set_tooltip_text(str(item.get("tooltip", " ".join(command))))
-            command = [os.path.expanduser(command[0]), *command[1:]]
+            button.set_tooltip_text(str(item.get("tooltip", " ".join(command or []))))
             button.set_property("focus-on-click", False)
             button.tap_started = 0.0
             button.tap_timer = 0
@@ -1194,7 +1312,10 @@ class KitKatBar:
                             0 <= y - oy - rect.y < rect.height):
                         return
                 self._animate_nav_tap(button)
-                self._run_action(button, command)
+                if command is None:
+                    self.keyboard.toggle()
+                else:
+                    self._run_action(button, command)
                 button.set_state_flags(Gtk.StateFlags.NORMAL, True)
 
             self._connect_action(button, "clicked", clicked)
@@ -1987,7 +2108,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
     Gtk.init(None)
     logging.getLogger(__name__).debug("GTK initialized; creating bar")
-    bar = KitKatBar(config)
+    bar = KitKatBar(config, args.config)
     logging.getLogger(__name__).debug("bar constructed; entering Gtk.main")
 
     Gtk.main()

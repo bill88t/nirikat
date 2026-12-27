@@ -26,8 +26,25 @@ DEFAULT_CONFIG = {
                     "exec": ["~/git/dotfiles/waybar/govfetch.sh"], "interval": 2,
                     "text_map": {"B": "Powersave", "C": "Conservative", "P": "Performance"}}],
     },
-    "navigation": {"buttons": [], "height": 44, "tap_animation_ms": 300,
+    "navigation": {"buttons": [
+        {"label": "▲", "command": ["niri", "msg", "action", "focus-window-up"]},
+        {"label": "▼", "command": ["niri", "msg", "action", "focus-window-down"]},
+        {"label": "◀", "command": ["niri", "msg", "action", "focus-column-left"]},
+        {"label": "▶", "command": ["niri", "msg", "action", "focus-column-right"]},
+        {"label": "×", "command": ["niri", "msg", "action", "close-window"]},
+        {"label": "⥂", "command": ["niri", "msg", "action", "switch-preset-column-width"]},
+        {"label": "▣", "command": ["niri", "msg", "action", "toggle-overview"]},
+    ], "height": 44, "tap_animation_ms": 300,
                    "menu_command": ["~/git/dotfiles/special_fuzzel"]},
+    "keyboard": {
+        "height": 300, "landscape_height": 230, "max_height_percent": 45,
+        "layouts": ["en", "el"], "font": "Roboto", "font_size": 24, "key_gap": 4,
+        "background": "#000000", "key_background": "#222222",
+        "modifier_background": "#161616", "foreground": "#ffffff",
+        "secondary": "#aaaaaa", "accent": "#33b5e5", "key_preview": False,
+        "long_press_ms": 400, "repeat_delay_ms": 450, "repeat_interval_ms": 50,
+        "double_tap_ms": 300, "terminal_row": False,
+    },
     "notifications": {"dismiss_animation_ms": 200, "ticker_ms": 2600, "ticker_animation_ms": 180},
 }
 
@@ -36,6 +53,9 @@ def load_config(path: str | Path) -> dict:
     """Load TOML settings, filling omitted tables with safe defaults."""
     with Path(path).open("rb") as config_file:
         supplied = tomllib.load(config_file)
+
+    if not isinstance(supplied.get("keyboard", {}), dict):
+        raise ValueError("keyboard must be a table")
 
     config = {
         **DEFAULT_CONFIG,
@@ -49,6 +69,7 @@ def load_config(path: str | Path) -> dict:
             **DEFAULT_CONFIG["navigation"],
             **supplied.get("navigation", {}),
         },
+        "keyboard": {**DEFAULT_CONFIG["keyboard"], **supplied.get("keyboard", {})},
     }
 
     height = config["bar"]["height"]
@@ -66,6 +87,27 @@ def load_config(path: str | Path) -> dict:
     timeout = config["shade"]["interaction_timeout_ms"]
     if type(timeout) is not int or not 1 <= timeout <= 5000:
         raise ValueError("shade.interaction_timeout_ms must be between 1 and 5000")
+    keyboard = config["keyboard"]
+    for key in ("height", "landscape_height", "font_size", "long_press_ms",
+                "repeat_delay_ms", "repeat_interval_ms", "double_tap_ms"):
+        if type(keyboard[key]) is not int or not 1 <= keyboard[key] <= 2**31 - 1:
+            raise ValueError(f"keyboard.{key} must be a positive integer")
+    if type(keyboard["key_gap"]) is not int or not 0 <= keyboard["key_gap"] <= 2**31 - 1:
+        raise ValueError("keyboard.key_gap must be a nonnegative integer")
+    if type(keyboard["max_height_percent"]) is not int or not 1 <= keyboard["max_height_percent"] <= 100:
+        raise ValueError("keyboard.max_height_percent must be an integer between 1 and 100")
+    layouts = keyboard["layouts"]
+    if (not isinstance(layouts, list) or not layouts or
+            any(not isinstance(layout, str) or layout not in ("en", "el") for layout in layouts) or
+            len(layouts) != len(set(layouts))):
+        raise ValueError("keyboard.layouts must contain unique supported layouts: en and/or el")
+    for key in ("font", "background", "key_background", "modifier_background",
+                "foreground", "secondary", "accent"):
+        if not isinstance(keyboard[key], str) or not keyboard[key].strip():
+            raise ValueError(f"keyboard.{key} must be a nonempty string")
+    for key in ("key_preview", "terminal_row"):
+        if type(keyboard[key]) is not bool:
+            raise ValueError(f"keyboard.{key} must be a boolean")
     for key in ("ticker_ms", "ticker_animation_ms"):
         duration = config["notifications"][key]
         if type(duration) is not int or not 0 <= duration <= 2**31 - 1:

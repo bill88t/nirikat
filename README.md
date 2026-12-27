@@ -5,7 +5,7 @@ A KitKat-inspired desktop shell for Niri, built with Python, GTK3 and layer-shel
 ## Requirements
 
 - Python 3.11+
-- GTK3, PyGObject, Pycairo, gtk-layer-shell. The bar hosts the `org.kde.StatusNotifierWatcher` D-Bus service itself for application tray icons (no external tray watcher needed; if another program already owns the watcher, the bar uses that one).
+- GTK3, PyGObject, Pycairo, gtk-layer-shell, Wayland and libxkbcommon. The keyboard uses the system Wayland and libxkbcommon libraries through Python's `ctypes`. The bar hosts the `org.kde.StatusNotifierWatcher` D-Bus service itself for application tray icons (no external tray watcher needed; if another program already owns the watcher, the bar uses that one).
 - `wpctl` for PipeWire volume control
 - `brightnessctl` and a supported backlight for brightness control
 - Niri is required for the default navigation buttons, the keyboard layout indicator and fullscreen hiding.
@@ -23,8 +23,9 @@ The bar reads battery state and network counters from Linux sysfs/procfs. CPU an
 | `nirikat-launcher --notifications` | `python -m kitkat_statusbar.launcher --notifications` | Toggle Notifications on the left |
 | `nirikat-launcher --tray` | `python -m kitkat_statusbar.launcher --tray` | Toggle Quick Settings on the right |
 | `nirikat-launcher --dismiss-notifications` | `python -m kitkat_statusbar.launcher --dismiss-notifications` | Dismiss notifications currently held by the bar |
+| `nirikat-keyboard` | `python -m kitkat_statusbar.keyboard` | Tablet keyboard process, normally started and controlled by the bar |
 
-Both commands accept `--config /path/to/config.toml`. The `nirikat` package replaces `kitkat-statusbar` and retains `/etc/kitkat-statusbar/config.toml` as the system config path and `kitkat-statusbar` as a compatibility command. Back up any changes to the system TOML before switching packages; if pacman leaves a `.pacsave`, recover those changes from it.
+All three commands accept `--config /path/to/config.toml`. Installed wrappers use `/etc/kitkat-statusbar/config.toml` by default; the bar passes its selected config to its keyboard child. The `nirikat` package replaces `kitkat-statusbar` and retains that system config path and `kitkat-statusbar` as a compatibility command. Back up any changes to the system TOML before switching packages; if pacman leaves a `.pacsave`, recover those changes from it.
 
 ## App drawer and picker
 
@@ -54,7 +55,7 @@ The picker doesn't execute the chosen text. Opening any NiriKat menu closes the 
 - The shade dims the full output. On wide displays the panel is right-aligned unless a side swipe says otherwise. Drag up from the bottom handle, swipe up anywhere on the dimmed background or on the panel itself, or press Escape to close it. Swipes that start on a page with scrollable content keep scrolling that page instead.
 - The header’s grid/list button flips between Notifications and Quick Settings; the button to its left clears all notifications and closes the shade. Swipe a notification left or right to dismiss it. Tap Volume or Brightness to show a temporary slider. The volume popup also provides mute.
 - Tap Wi-Fi or Bluetooth to open its manager; hold either tile to toggle the radio. Airplane mode uses NetworkManager's `radio all` and does not change Bluetooth. The Settings tile appears only when a command is configured.
-- The Navigation tile toggles a KitKat-style bottom bar. The first button (`○`) opens Quick Actions via `~/git/dotfiles/special_fuzzel`, the same script as Win+S in the dotfiles. Set `navigation.menu_command` to a different argument array to open another menu, or to `[]` to hide the button. The rest are the configured Niri action buttons. The bar reserves space at the bottom and stays up after the shade closes until you toggle it off.
+- The Navigation tile toggles a KitKat-style bottom bar. The first button (`○`) opens Quick Actions via `~/git/dotfiles/special_fuzzel`, the same script as Win+S in the dotfiles. Set `navigation.menu_command` to a different argument array to open another menu, or to `[]` to hide the button. The keyboard button follows it; the remaining buttons run the configured Niri actions. The bar reserves space at the bottom and stays up after the shade closes until you toggle it off.
 - The network speed readout hides itself while traffic stays under `features.network_idle_bps` (1024 B/s by default).
 - The active Niri keyboard layout is shown between the network readout and the tray: `EN` for English and `GR` for Greek. Other layouts are hidden. Like the Waybar readout, this is display-only. Disable with `keyboard_layout = false` under `[features]`.
 - The bar hides itself while the focused window is fullscreen on its output and comes back when the window leaves fullscreen. Windowed (fake) fullscreen keeps the bar visible by design. Disable with `hide_in_fullscreen = false` under `[features]`. Requires a running Niri (via `$NIRI_SOCKET`; the connection is made through the compositor's IPC event stream, without polling).
@@ -75,6 +76,14 @@ The bar tries the supplied app icon, the sender's desktop entry, and the install
 `config.toml` is the complete default configuration. Values include the bar/shade colors and dimensions, enabled features, refresh periods, volume controls, `[[navigation.buttons]]` entries and `navigation.height`. Each navigation command is an argument array, not a shell string. Older configs can add `dismiss_animation_ms = 200` under `[notifications]` to tune the swipe and card collapse animations (the default is 200 ms).
 
 Sizes are in GTK logical pixels; the Wayland compositor handles output scaling. Update older configs to `[bar]` `height = 32` and `font_size = 15` for the current defaults; older `navigation.height = 56` stays valid but 44 is the new default. `[shade]` sets the landscape panel dimensions, swipe thresholds, animation durations and slider timeout. Under `[notifications]`, `max_icons` limits unread icons and `ticker_ms` is the hold time **per line** (zero disables the ticker). Older configs can add `ticker_animation_ms = 180` to tune the slide duration (zero disables the animation).
+
+### Tablet keyboard
+
+The keyboard runs only while the navigation bar is active. It shows or hides on input activation and can also be toggled with the keyboard button; a manual choice lasts until the next actual input activation transition. It does not provide suggestions. The keyboard requires compositor support for the Wayland input-method-v2 and virtual-keyboard-v1 protocols.
+
+The optional `[keyboard]` table controls portrait `height = 300`, `landscape_height = 230`, and `max_height_percent = 45` of the output. `layouts = ["en", "el"]` selects the English and Greek layouts; at least one unique supported layout is required. Appearance defaults are `font = "Roboto"`, `font_size = 24`, `key_gap = 4`, `background = "#000000"`, `key_background = "#222222"`, `modifier_background = "#161616"`, `foreground = "#ffffff"`, `secondary = "#aaaaaa"`, and `accent = "#33b5e5"`. Magnified tap previews default to off; set `key_preview = true` to enable them. Holo pressed feedback and long-press alternatives remain available with previews off. `long_press_ms = 400`, `repeat_delay_ms = 450`, `repeat_interval_ms = 50`, and `double_tap_ms = 300` control timing. Set `terminal_row = true` to enable the extra terminal row. Dimensions and timings are positive integers except `key_gap`, which may be zero; the height percentage must be 1–100.
+
+Migration: existing configs without `[keyboard]` inherit these defaults and may add only the settings they want to change. Explicit existing keyboard values override the new defaults: to adopt the new appearance and disable previews, remove those entries or set `background = "#000000"`, `key_background = "#222222"`, `modifier_background = "#161616"`, and `key_preview = false` under `[keyboard]`. Package upgrades may preserve the existing system config and install the new one as a `.pacnew`; merge it as needed. The new shipped navigation direction order is up, down, left, right. Existing `[[navigation.buttons]]` lists are preserved exactly; reorder their four direction entries manually to adopt the new order, leaving custom actions intact. Configs without a button list inherit the new defaults.
 
 ### Quick Settings layout
 

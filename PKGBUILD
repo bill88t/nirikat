@@ -13,6 +13,8 @@ depends=(
     'python-setproctitle'
     'python-cairo'
     'gtk-layer-shell'
+    'wayland'
+    'libxkbcommon'
     'libdbusmenu-gtk3'
 )
 backup=('etc/kitkat-statusbar/config.toml')
@@ -48,5 +50,6 @@ package() {
         "$pkgdir/etc/kitkat-statusbar/config.toml"
     install -Dm755 "$startdir/packaging/nirikat-bar" "$pkgdir/usr/bin/nirikat-bar"
     install -Dm755 "$startdir/packaging/nirikat-launcher" "$pkgdir/usr/bin/nirikat-launcher"
+    install -Dm755 "$startdir/packaging/nirikat-keyboard" "$pkgdir/usr/bin/nirikat-keyboard"
     ln -s nirikat-bar "$pkgdir/usr/bin/kitkat-statusbar"
 }
