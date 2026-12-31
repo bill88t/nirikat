@@ -29,7 +29,9 @@ All three commands accept `--config /path/to/config.toml`. Installed wrappers us
 
 ## App drawer and picker
 
-The drawer follows the [Nexus 5 KitKat launcher](https://www.androidpolice.com/2013/11/16/getting-to-know-android-4-4-kitkat-edition-android-gets-cleaner-brighter-more-useful): large icons and labels on translucent, horizontally paged screens with page dots. Type to filter the apps, or browse by touch. Escape or another invocation closes the drawer. It doesn't reserve screen space or run inside the bar process.
+The app drawer uses an Android 4 Holo header and a translucent black background. The grid fits as many 112 × 88 logical-pixel slots as the available space allows, with 48-pixel icons. It reflows when the display rotates or the available space changes.
+
+Click a dot to jump to a page, use the arrows beside the dots, swipe horizontally, or press Page Up / Page Down. Type to filter apps. Press Down to enter the grid, then use the arrow keys and Enter to launch an app. Escape or another invocation closes the drawer. It doesn't reserve screen space or run inside the bar process.
 
 To switch your Niri app launcher, replace the existing binding inside `binds`:
 
