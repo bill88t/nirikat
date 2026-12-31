@@ -1909,7 +1909,8 @@ class KitKatBar:
         valid = self._blank_allowed and self._input_valid(gesture)
         pulling = self._blank_pulling
         self._blank_allowed = self._blank_pulling = False
-        if valid and pulling:
+        # Already fully open: no settling animation will clear the drag timeout.
+        if valid and pulling and self.shade_progress < 1:
             self._finish_shade_drag(y)
         else:
             self._end_input(gesture)
