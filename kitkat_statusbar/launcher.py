@@ -4,15 +4,11 @@ import argparse
 import logging
 from pathlib import Path
 import signal
-import subprocess
 import sys
 import threading
 
 from .gtk_runtime import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango, prepare_window
 from .config import load_config
-from .notifications import request_dismiss_all
-from .power_menu import PowerMenu
-from .shade_control import request_shade
 
 
 # Minimum slot dimensions in GTK logical pixels; spread any remainder evenly.
@@ -48,7 +44,7 @@ _APP_CSS = """
 .drawer.apps button:focus { outline: 1px solid %(accent)s; outline-offset: -1px; }
 .drawer.apps button:disabled { opacity: 0.28; }
 .drawer.apps .app-button label {
-    font-size: 13px; font-weight: normal; text-shadow: 0 1px 2px black;
+    font-size: 13px; font-weight: normal; text-shadow: none;
     padding: 0 4px;
 }
 .drawer.apps .page-dot {
@@ -58,10 +54,10 @@ _APP_CSS = """
 """
 
 
-def _capture_keys(widget, callback, *args):
+def _capture_keys(widget, callback):
     keys = Gtk.EventControllerKey()
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-    keys.connect("key-pressed", callback, *args)
+    keys.connect("key-pressed", callback)
     widget.add_controller(keys)
 
 
@@ -71,6 +67,10 @@ class Drawer:
         self.rows = rows
         self.nth = nth
         self.result = None
+        if rows is None:
+            # Overlap desktop-file I/O with window and widget construction.
+            self._closed = False
+            threading.Thread(target=self._load_apps, daemon=True).start()
         self.window = Gtk.ApplicationWindow(application=application)
         prepare_window(self.window)
         self.window.set_title("NiriKat Launcher")
@@ -157,8 +157,9 @@ class Drawer:
             self.page = self.page_count = 0
             self.columns = self.page_size = 0
             self.buttons = {}
+            self._app_buttons = {}
+            self._icon_tick = 0
             self._layout_pending = False
-            self._closed = False
             self.window.connect("unrealize", self._drawer_destroyed)
             # Only the empty sizing child contributes to the minimum. The old
             # grid must not prevent the drawer from shrinking during rotation.
@@ -170,6 +171,10 @@ class Drawer:
             sizing.connect("resize", self._grid_allocated)
             area.set_child(sizing)
             self.stack = Gtk.Stack()
+            _capture_keys(self.stack, self._grid_key)
+            self._theme = Gtk.IconTheme.get_for_display(self.window.get_display())
+            self._theme_handler = self._theme.connect("changed", self._icons_changed)
+            self.window.connect("notify::scale-factor", self._icons_changed)
             area.add_overlay(self.stack)
             area.set_clip_overlay(self.stack, True)
             outer.append(area)
@@ -198,9 +203,6 @@ class Drawer:
             outer.append(scroll)
             self.select = select
         self._refresh()
-        if rows is None:
-            # Scan desktop entries while GTK initializes the first frame.
-            threading.Thread(target=self._load_apps, daemon=True).start()
         self.window.present()
         self.entry.grab_focus()
 
@@ -255,6 +257,8 @@ class Drawer:
 
     def _drawer_destroyed(self, *_):
         self._closed = True
+        self._stop_icons()
+        self._theme.disconnect(self._theme_handler)
 
     def _load_apps(self):
         try:
@@ -315,7 +319,10 @@ class Drawer:
             if selected:
                 self.listbox.select_row(selected)
             return
-        self.matches = [(name, app) for folded, name, app in self.apps if query in folded]
+        matches = [(name, app) for folded, name, app in self.apps if query in folded]
+        if self.page == 0 and self.buttons and matches == self.matches:
+            return
+        self.matches = matches
         self._reset_pages()
 
     def _grid_allocated(self, area, _width, _height):
@@ -347,6 +354,7 @@ class Drawer:
 
     def _reset_pages(self, anchor=0, focus=False):
         self._drag_cancel()
+        self._stop_icons()
         self.buttons.clear()
         while (child := self.stack.get_first_child()) is not None:
             self.stack.remove(child)
@@ -358,30 +366,33 @@ class Drawer:
         page, index = divmod(anchor, self.page_size)
         self._show_page(page, focus, index)
 
+    def _app_button(self, name, app):
+        # A filter or rotation changes the slot, not the app or its icon.
+        button = self._app_buttons.get(app)
+        if button is not None:
+            if (grid := button.get_parent()) is not None:
+                grid.remove(button)
+            return button
+
+        button = Gtk.Button(hexpand=True, vexpand=True, tooltip_text=name)
+        button.add_css_class("app-button")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        # Reserve the icon's space so labels and tap targets never move as it loads.
+        button.image = Gtk.Image(pixel_size=_ICON_SIZE, height_request=_ICON_SIZE)
+        box.append(button.image)
+        box.append(Gtk.Label(label=name, single_line_mode=True, ellipsize=Pango.EllipsizeMode.END,
+                             max_width_chars=14))
+        button.set_child(box)
+        button.connect("clicked", self._launch, app)
+        self._app_buttons[app] = button
+        return button
+
     def _add_app_page(self, page):
         start = page * self.page_size
         grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
         page_buttons = []
         for index, (name, app) in enumerate(self.matches[start:start + self.page_size]):
-            button = Gtk.Button(hexpand=True, vexpand=True)
-            button.add_css_class("app-button")
-            button.set_tooltip_text(name)
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
-            icon = app.get_icon()
-            if icon:
-                image = Gtk.Image.new_from_gicon(icon)
-            else:
-                image = Gtk.Image.new_from_icon_name("application-x-executable")
-            image.set_pixel_size(_ICON_SIZE)
-            box.append(image)
-            label = Gtk.Label(label=name)
-            label.set_single_line_mode(True)
-            label.set_ellipsize(Pango.EllipsizeMode.END)
-            label.set_max_width_chars(14)
-            box.append(label)
-            button.set_child(box)
-            button.connect("clicked", self._launch, app)
-            _capture_keys(button, self._grid_key, start + index)
+            button = self._app_button(name, app)
             grid.attach(button, index % self.columns, index // self.columns, 1, 1)
             page_buttons.append(button)
         # GTK collapses empty tracks. One spacer per missing row or column is enough.
@@ -392,6 +403,50 @@ class Drawer:
             grid.attach(Gtk.Box(), 0, row, 1, 1)
         self.buttons[page] = page_buttons
         self.stack.add_named(grid, str(page))
+
+    def _stop_icons(self):
+        if self._icon_tick:
+            self.stack.remove_tick_callback(self._icon_tick)
+            self._icon_tick = 0
+
+    def _icons_changed(self, *_):
+        if not self._closed:
+            for button in self._app_buttons.values():
+                button.image.clear()
+            self._queue_icons()
+
+    def _queue_icons(self):
+        self._stop_icons()
+        start = self.page * self.page_size
+        pending = [(button.image, self.matches[start + i][1])
+                   for i, button in enumerate(self.buttons.get(self.page, ()))
+                   if button.image.get_paintable() is None]
+        if not pending:
+            return
+
+        scale = self.stack.get_scale_factor()
+        direction = self.stack.get_direction()
+        fallback = Gio.ThemedIcon.new("application-x-executable")
+        batch = []
+
+        def tick(_widget, _clock, *_args):
+            # Snapshotting an unfinished icon can block on GTK's loader. Give
+            # each batch a frame's head start, painting just labels on frame one.
+            for image, paintable in batch:
+                image.set_from_paintable(paintable)
+            batch.clear()
+            if not pending:
+                self._icon_tick = 0
+                return GLib.SOURCE_REMOVE
+            count = 2 * self.columns
+            for image, app in pending[:count]:
+                paintable = self._theme.lookup_by_gicon(app.get_icon() or fallback, _ICON_SIZE,
+                                                        scale, direction, Gtk.IconLookupFlags.PRELOAD)
+                batch.append((image, paintable))
+            del pending[:count]
+            return GLib.SOURCE_CONTINUE
+
+        self._icon_tick = self.stack.add_tick_callback(tick)
 
     def _show_page(self, page, focus=False, index=0):
         if not self.page_count:
@@ -406,6 +461,7 @@ class Drawer:
             self.stack.set_visible_child_full(str(page), transition)
             self.page = page
             self._update_pager()
+            self._queue_icons()
         if focus:
             self.buttons[page][min(index, len(self.buttons[page]) - 1)].grab_focus()
 
@@ -436,11 +492,16 @@ class Drawer:
         elif button is not None and button.get_mapped() and max(abs(dx), abs(dy)) <= 12:
             button.emit("clicked")
 
-    def _grid_key(self, _keys, keyval, _code, _state, index):
+    def _grid_key(self, _keys, keyval, _code, _state):
         delta = {Gdk.KEY_Left: -1, Gdk.KEY_Right: 1,
                  Gdk.KEY_Up: -self.columns, Gdk.KEY_Down: self.columns}.get(keyval)
         if delta is None:
             return False
+        current = self.buttons.get(self.page, ())
+        focused = self.window.get_focus()
+        if focused not in current:
+            return False
+        index = self.page * self.page_size + current.index(focused)
         target = max(0, min(index + delta, len(self.matches) - 1))
         page, slot = divmod(target, self.page_size)
         self._show_page(page, True, slot)
@@ -516,8 +577,12 @@ def main(argv: list[str] | None = None) -> int:
                            or args.select is not None or args.prompt is not None):
         parser.error("--compact, --toggle, --with-nth, --select and --prompt require --dmenu")
     if args.notifications or args.tray:
+        from .shade_control import request_shade
+
         return request_shade(args.tray)
     if args.dismiss_notifications:
+        from .notifications import request_dismiss_all
+
         return request_dismiss_all()
     try:
         config = load_config(args.config)
@@ -532,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     suffix = "PowerMenu" if args.power_menu else "Picker" if args.dmenu else "Launcher"
     app = Gtk.Application(application_id=f"io.github.bill88t.NiriKat.{suffix}", flags=flags)
     drawer: Drawer | None = None
-    power: PowerMenu | None = None
+    power = None
     failed = False
     owner_id = 0
     held = False
@@ -554,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal drawer, power, failed
         try:
             if args.power_menu:
+                from .power_menu import PowerMenu
+
                 power = PowerMenu(app, config)
             else:
                 drawer = Drawer(app, config, rows, args.select, args.prompt, args.with_nth, compact=args.compact)
@@ -601,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
     if failed or status:
         return status or 1
     if power is not None and power.command is not None:
+        import subprocess
+
         try:
             subprocess.run(power.command, check=True, timeout=5)
         except (OSError, subprocess.SubprocessError) as error:
