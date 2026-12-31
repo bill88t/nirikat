@@ -8,14 +8,14 @@ url='https://github.com/bill88t/nirikat'
 license=('unknown')
 depends=(
     'python>=3.11'
-    'gtk3'
-    'python-gobject'
+    'gtk4>=4.16'
+    'python-gobject>=3.48.2'
     'python-setproctitle'
-    'python-cairo'
-    'gtk-layer-shell'
+    'gtk4-layer-shell'
+    'graphene'
     'wayland'
     'libxkbcommon'
-    'libdbusmenu-gtk3'
+    'libdbusmenu-glib'
 )
 backup=('etc/kitkat-statusbar/config.toml')
 provides=("kitkat-statusbar=$pkgver")

@@ -1,16 +1,24 @@
 # NiriKat
 
-A KitKat-inspired desktop shell for Niri, built with Python, GTK3 and layer-shell. The status bar provides the pull-down shade, Quick Settings, navigation buttons and a notification daemon. The app drawer and script picker run separately, on demand.
+A KitKat-inspired desktop shell for Niri, built with Python, GTK 4 and layer-shell. The status bar provides the pull-down shade, Quick Settings, navigation buttons and a notification daemon. The app drawer and script picker run separately, on demand.
 
 ## Requirements
 
 - Python 3.11+
-- GTK3, PyGObject, Pycairo, gtk-layer-shell, Wayland and libxkbcommon. The keyboard uses the system Wayland and libxkbcommon libraries through Python's `ctypes`. The bar hosts the `org.kde.StatusNotifierWatcher` D-Bus service itself for application tray icons (no external tray watcher needed; if another program already owns the watcher, the bar uses that one).
+- GTK 4.16+, PyGObject 3.48.2+, python-setproctitle, Graphene, gtk4-layer-shell, libdbusmenu-glib, Wayland and libxkbcommon. The keyboard uses the system Wayland and libxkbcommon libraries through Python's `ctypes`. The bar hosts the `org.kde.StatusNotifierWatcher` D-Bus service itself for application tray icons (no external tray watcher needed; if another program already owns the watcher, the bar uses that one).
 - `wpctl` for PipeWire volume control
 - `brightnessctl` and a supported backlight for brightness control
 - Niri is required for the default navigation buttons, the keyboard layout indicator and fullscreen hiding.
 
 The bar reads battery state and network counters from Linux sysfs/procfs. CPU and RAM display work without external commands. Missing optional services leave the related controls present but inactive or show an unavailable value.
+
+## Rendering
+
+The bar, shade, navigation buttons, keyboard and launcher use GTK 4's scene renderer. NiriKat requests Vulkan by default and lets GTK fall back to another available renderer, including OpenGL and ultimately software Cairo, if initialization fails. A driver that hangs after initialization may still need a manual override.
+
+Set `GSK_RENDERER=gl` or `GSK_RENDERER=cairo` before a command to override the preference. For example, `GSK_RENDERER=cairo python -m kitkat_statusbar.launcher` runs the checkout with software rendering. Use `-d` or `--debug` on the bar or launcher to log the actual renderer to stderr as each window is realized. The bar forwards that flag to its keyboard child. Look for `GskVulkanRenderer`, `GskGLRenderer` or `GskCairoRenderer`. A Vulkan or GL renderer can itself be backed by a software driver. This migration needs **gtk4-layer-shell**, not the GTK 3 `gtk-layer-shell` library. Existing TOML files need no changes.
+
+The shade, navbar and keyboard keep their graphics surfaces warm for about five seconds after hiding. If they stay hidden, NiriKat releases their renderers and buffers. Reopening recreates the surface without discarding notifications or settings.
 
 ## Commands
 
@@ -20,12 +28,14 @@ The bar reads battery state and network counters from Linux sysfs/procfs. CPU an
 | `nirikat-launcher` | `python -m kitkat_statusbar.launcher` | Fullscreen application drawer |
 | `nirikat-launcher --dmenu` | `python -m kitkat_statusbar.launcher --dmenu` | Pick a line of text from stdin |
 | `nirikat-launcher --power-menu` | `python -m kitkat_statusbar.launcher --power-menu` | Open the power menu |
-| `nirikat-launcher --notifications` | `python -m kitkat_statusbar.launcher --notifications` | Toggle Notifications on the left |
-| `nirikat-launcher --tray` | `python -m kitkat_statusbar.launcher --tray` | Toggle Quick Settings on the right |
+| `nirikat-launcher --notifications` | `python -m kitkat_statusbar.launcher --notifications` | Toggle Notifications in the center |
+| `nirikat-launcher --tray` | `python -m kitkat_statusbar.launcher --tray` | Toggle Quick Settings in the center |
 | `nirikat-launcher --dismiss-notifications` | `python -m kitkat_statusbar.launcher --dismiss-notifications` | Dismiss notifications currently held by the bar |
 | `nirikat-keyboard` | `python -m kitkat_statusbar.keyboard` | Tablet keyboard process, normally started and controlled by the bar |
 
 All three commands accept `--config /path/to/config.toml`. Installed wrappers use `/etc/kitkat-statusbar/config.toml` by default; the bar passes its selected config to its keyboard child. The `nirikat` package replaces `kitkat-statusbar` and retains that system config path and `kitkat-statusbar` as a compatibility command. Back up any changes to the system TOML before switching packages; if pacman leaves a `.pacsave`, recover those changes from it.
+
+To try the whole shell without reinstalling, stop the installed bar first, then run `python -m kitkat_statusbar.app -d --config ./config.toml` from the checkout root. In that directory the bar starts the checkout's keyboard too. Run the launcher separately from the same directory; close any already-open drawer first so the existing instance doesn't handle the request.
 
 ## App drawer and picker
 
@@ -54,7 +64,8 @@ The picker doesn't execute the chosen text. Opening any NiriKat menu closes the 
 ## Interaction
 
 - Drag down from the left half of the top edge for Notifications or from the right half for Quick Settings. The panel appears under your finger: the drag origin picks the left, middle or right spawn position. The panel follows touch or mouse motion, then animates open or closed on release.
-- The shade dims the full output. On wide displays the panel is right-aligned unless a side swipe says otherwise. Drag up from the bottom handle, swipe up anywhere on the dimmed background or on the panel itself, or press Escape to close it. Swipes that start on a page with scrollable content keep scrolling that page instead.
+- The `--notifications` and `--tray` shortcuts open the shade in the center. Repeat the same shortcut to close it, or use the other shortcut to flip pages in place, just like the header button.
+- The shade dims the full output. Drag up from the bottom handle, swipe up anywhere on the dimmed background or on the panel itself, or press Escape to close it. Swipes that start on a page with scrollable content keep scrolling that page instead.
 - The header’s grid/list button flips between Notifications and Quick Settings; the button to its left clears all notifications and closes the shade. Swipe a notification left or right to dismiss it. Tap Volume or Brightness to show a temporary slider. The volume popup also provides mute.
 - Tap Wi-Fi or Bluetooth to open its manager; hold either tile to toggle the radio. Airplane mode uses NetworkManager's `radio all` and does not change Bluetooth. The Settings tile appears only when a command is configured.
 - The Navigation tile toggles a KitKat-style bottom bar. The first button (`○`) opens Quick Actions via `~/git/dotfiles/special_fuzzel`, the same script as Win+S in the dotfiles. Set `navigation.menu_command` to a different argument array to open another menu, or to `[]` to hide the button. The keyboard button follows it; the remaining buttons run the configured Niri actions. The bar reserves space at the bottom and stays up after the shade closes until you toggle it off.

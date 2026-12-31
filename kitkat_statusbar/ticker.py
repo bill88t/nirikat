@@ -1,17 +1,14 @@
 """One-row, upward-scrolling notification ticker."""
 
-import gi
-
-gi.require_version("Gtk", "3.0")
-gi.require_version("Pango", "1.0")
-from gi.repository import GLib, Gtk, Pango
+from .gtk_runtime import GLib, Graphene, Gtk, Pango
 
 
-class NotificationTicker(Gtk.DrawingArea):
+class NotificationTicker(Gtk.Widget):
     def __init__(self, hold_ms: int, slide_ms: int, finished) -> None:
         super().__init__()
-        self.set_has_window(False)
-        self.get_style_context().add_class("ticker-text")
+        self.add_css_class("ticker-text")
+        self.set_hexpand(True)
+        self.set_overflow(Gtk.Overflow.HIDDEN)
         self.hold_ms = hold_ms
         self.slide_ms = slide_ms
         self._finished = finished
@@ -25,8 +22,6 @@ class NotificationTicker(Gtk.DrawingArea):
         self._started_us = 0
         self._tick = 0
         self._hold = 0
-        self.connect_after("size-allocate", self._rewrap)
-        self.connect("draw", self._draw_text)
 
     def play(self, message: str) -> bool:
         if self.hold_ms <= 0 or not message.strip():
@@ -36,9 +31,9 @@ class NotificationTicker(Gtk.DrawingArea):
         self._advance()
         return True
 
-    def _rewrap(self, _widget, allocation) -> None:
-        if self._target is not None and allocation.width != self._wrap_width:
-            self._wrap_line(allocation.width)
+    def do_size_allocate(self, width, height, baseline) -> None:
+        if self._target is not None and width != self._wrap_width:
+            self._wrap_line(width)
             self.queue_draw()
 
     def _wrap_line(self, width: int) -> None:
@@ -88,7 +83,7 @@ class NotificationTicker(Gtk.DrawingArea):
             self._target = self.create_pango_layout("")
             self._target.set_single_paragraph_mode(True)
             self._target.set_ellipsize(Pango.EllipsizeMode.END)
-            self._wrap_line(self.get_allocated_width())
+            self._wrap_line(self.get_width())
 
         # On preemption retain only lines already at or above center, so
         # an interrupted incoming line doesn't scroll through the center.
@@ -130,17 +125,15 @@ class NotificationTicker(Gtk.DrawingArea):
         self._advance()
         return GLib.SOURCE_REMOVE
 
-    def _draw_text(self, _widget, cr) -> bool:
-        width, height = self.get_allocated_width(), self.get_allocated_height()
-        style = self.get_style_context()
-        cr.save()
-        cr.rectangle(0, 0, width, height)
-        cr.clip()
+    def do_snapshot(self, snapshot) -> None:
+        width, height = self.get_width(), self.get_height()
+        color = self.get_color()
         for layout, y in self._panes:
             if layout.get_width() != width * Pango.SCALE:
                 layout.set_width(width * Pango.SCALE)
             _, text_height = layout.get_pixel_size()
             top = (height - text_height) / 2 + (y - self._offset) * height
-            Gtk.render_layout(style, cr, 0, round(top), layout)
-        cr.restore()
-        return False
+            snapshot.save()
+            snapshot.translate(Graphene.Point().init(0, round(top)))
+            snapshot.append_layout(layout, color)
+            snapshot.restore()

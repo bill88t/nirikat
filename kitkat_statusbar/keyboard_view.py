@@ -3,13 +3,7 @@
 from dataclasses import dataclass
 import time
 
-import gi
-
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-gi.require_version("Pango", "1.0")
-gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
+from .gtk_runtime import Gdk, GLib, Graphene, Gsk, Gtk, Pango
 
 from . import keyboard_layouts
 
@@ -31,7 +25,7 @@ class _Touch:
     swiped: bool = False
 
 
-class KeyboardView(Gtk.DrawingArea):
+class KeyboardView(Gtk.Widget):
     """Draw keys and translate independent touch sequences into send calls."""
 
     def __init__(self, options, send, hide):
@@ -59,15 +53,10 @@ class KeyboardView(Gtk.DrawingArea):
         self._rects = []
         self._geometry_signature = None
         self.set_can_focus(False)
-        self.add_events(Gdk.EventMask.TOUCH_MASK | Gdk.EventMask.BUTTON_PRESS_MASK |
-                        Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
-        self.connect("draw", self._draw)
-        self.connect("touch-event", self._touch_event)
-        self.connect("button-press-event", self._button_press)
-        self.connect("button-release-event", self._button_release)
-        self.connect("motion-notify-event", self._pointer_motion)
+        controller = Gtk.EventControllerLegacy.new()
+        controller.connect("event", self._event)
+        self.add_controller(controller)
         self.connect("unmap", lambda *_: self.reset())
-        self.connect("destroy", lambda *_: self.reset())
 
     @property
     def _language(self):
@@ -155,13 +144,24 @@ class KeyboardView(Gtk.DrawingArea):
     def _rect_for(self, key):
         return next((r for r in self._geometry() if r[0] is key), None)
 
-    def _color(self, cr, name):
+    def _color(self, name):
         rgba = Gdk.RGBA()
         if not rgba.parse(self.options[name]):
             rgba.parse("#ffffff" if name in ("foreground", "secondary") else "#333333")
-        cr.set_source_rgba(rgba.red, rgba.green, rgba.blue, rgba.alpha)
+        return rgba
 
-    def _label(self, cr, label, x, y, width, height, size, color="foreground"):
+    def _box(self, snapshot, name, x, y, width, height, radius=0):
+        if width <= 0 or height <= 0:
+            return
+        bounds = Graphene.Rect().init(x, y, width, height)
+        if radius:
+            clip = Gsk.RoundedRect().init_from_rect(bounds, radius)
+            snapshot.push_rounded_clip(clip)
+        snapshot.append_color(self._color(name), bounds)
+        if radius:
+            snapshot.pop()
+
+    def _label(self, snapshot, label, x, y, width, height, size, color="foreground"):
         layout = self.create_pango_layout(label)
         font = Pango.FontDescription()
         font.set_family(str(self.options["font"]))
@@ -172,9 +172,10 @@ class KeyboardView(Gtk.DrawingArea):
         layout.set_ellipsize(Pango.EllipsizeMode.END)
         layout.set_alignment(Pango.Alignment.CENTER)
         _, logical = layout.get_pixel_extents()
-        self._color(cr, color)
-        cr.move_to(x, y + (height - logical.height) / 2 - logical.y)
-        PangoCairo.show_layout(cr, layout)
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(x, y + (height - logical.height) / 2 - logical.y))
+        snapshot.append_layout(layout, self._color(color))
+        snapshot.restore()
 
     def _upper(self):
         return self._caps or self._shift or any(t.key and t.key.value == "shift" for t in self._touches.values())
@@ -184,47 +185,38 @@ class KeyboardView(Gtk.DrawingArea):
             return key.label.upper()
         return key.label
 
-    def _draw(self, _widget, cr):
+    def do_snapshot(self, snapshot):
         width, height = self.get_allocated_width(), self.get_allocated_height()
-        self._color(cr, "background")
-        cr.rectangle(0, 0, width, height)
-        cr.fill()
+        self._box(snapshot, "background", 0, 0, width, height)
         pressed = [t.key for t in self._touches.values() if t.key]
         for key, _x, _y, _w, _h, x, y, w, h in self._geometry():
             active = any(key is item for item in pressed) or (key.value == "shift" and (self._shift or self._caps)) or key.value in self._latched
-            self._color(cr, "accent" if active else "key_background" if key.kind == "text" else "modifier_background")
-            cr.rectangle(x, y, w, h)
-            cr.fill()
+            self._box(snapshot, "accent" if active else "key_background" if key.kind == "text" else "modifier_background", x, y, w, h)
             size = min(float(self.options["font_size"]), h * 0.55)
             if len(key.label) > 2:
                 size *= 0.7
-            self._label(cr, self._display(key), x, y, w, h, size)
+            self._label(snapshot, self._display(key), x, y, w, h, size)
             if key.alternatives:
-                self._label(cr, "·", x + w * .68, y, w * .28, h * .3, max(8, size * .5), "secondary")
+                self._label(snapshot, "·", x + w * .68, y, w * .28, h * .3, max(8, size * .5), "secondary")
             if key.value == "shift" and self._caps:
-                self._color(cr, "foreground")
-                cr.rectangle(x + w * .3, y + h * .78, w * .4, max(1, h * .035))
-                cr.fill()
+                self._box(snapshot, "foreground", x + w * .3, y + h * .78, w * .4, max(1, h * .035))
         # Previews are painted last, so they can cover neighboring keys without
         # creating a separate focusable surface.
         for touch in self._touches.values():
             if not touch.key or touch.swiped:
                 continue
             if touch.alternatives:
-                self._draw_alternatives(cr, touch)
+                self._draw_alternatives(snapshot, touch)
             elif self.options["key_preview"] and touch.key.kind == "text":
                 rect = self._rect_for(touch.key)
                 if rect:
                     _, x, y, w, h, *_ = rect
-                    pw, ph = max(w, h * .8), h * 1.15
+                    pw, ph = min(width, max(w, h * .8)), min(height, h * 1.15)
                     px = max(0, min(width - pw, x + (w - pw) / 2))
-                    py = y - ph if y >= ph else min(height - ph, y + h)
-                    self._color(cr, "accent")
-                    cr.rectangle(px, py, pw, ph)
-                    cr.fill()
-                    self._label(cr, self._display(touch.key), px, py, pw, ph,
+                    py = max(0, y - ph if y >= ph else min(height - ph, y + h))
+                    self._box(snapshot, "accent", px, py, pw, ph)
+                    self._label(snapshot, self._display(touch.key), px, py, pw, ph,
                                 min(float(self.options["font_size"]) * 1.4, ph * .6))
-        return False
 
     def _alternatives_rect(self, touch):
         rect = self._rect_for(touch.key)
@@ -238,50 +230,50 @@ class KeyboardView(Gtk.DrawingArea):
         py = y - h if y >= h else min(height - h, y + h)
         return px, py, cell, h
 
-    def _draw_alternatives(self, cr, touch):
+    def _draw_alternatives(self, snapshot, touch):
         rect = self._alternatives_rect(touch)
         if not rect:
             return
         x, y, cell, height = rect
         for index, value in enumerate(touch.alternatives):
-            self._color(cr, "accent" if index == touch.selected else "modifier_background")
-            cr.rectangle(x + index * cell, y, cell, height)
-            cr.fill()
+            self._box(snapshot, "accent" if index == touch.selected else "modifier_background", x + index * cell, y, cell, height)
             if self._upper():
                 value = value.upper()
-            self._label(cr, value, x + index * cell, y, cell, height,
+            self._label(snapshot, value, x + index * cell, y, cell, height,
                         min(float(self.options["font_size"]), height * .55))
 
-    def _touch_event(self, _widget, event):
-        sequence = event.get_event_sequence()
-        if event.type == Gdk.EventType.TOUCH_BEGIN:
-            self._begin(sequence, event.x, event.y)
-        elif event.type == Gdk.EventType.TOUCH_UPDATE:
-            self._move(sequence, event.x, event.y)
-        elif event.type == Gdk.EventType.TOUCH_END:
-            self._end(sequence, event.x, event.y)
-        elif event.type == Gdk.EventType.TOUCH_CANCEL:
+    def _event(self, _controller, event):
+        kind = event.get_event_type()
+        touch = kind in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.TOUCH_UPDATE,
+                         Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL)
+        if not touch and event.get_pointer_emulated():
+            return True
+        sequence = event.get_event_sequence() if touch else "pointer"
+        if kind == Gdk.EventType.TOUCH_CANCEL:
             self._cancel(sequence)
-        return True
-
-    @staticmethod
-    def _emulated(event):
-        getter = getattr(event, "get_pointer_emulated", None)
-        return bool(getter and getter())
-
-    def _button_press(self, _widget, event):
-        if event.button == 1 and not self._emulated(event):
-            self._begin("pointer", event.x, event.y)
-        return True
-
-    def _button_release(self, _widget, event):
-        if event.button == 1 and not self._emulated(event):
-            self._end("pointer", event.x, event.y)
-        return True
-
-    def _pointer_motion(self, _widget, event):
-        if not self._emulated(event) and "pointer" in self._touches:
-            self._move("pointer", event.x, event.y)
+            return True
+        if kind not in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.TOUCH_UPDATE,
+                        Gdk.EventType.TOUCH_END, Gdk.EventType.BUTTON_PRESS,
+                        Gdk.EventType.BUTTON_RELEASE, Gdk.EventType.MOTION_NOTIFY):
+            return False
+        if kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE) and event.get_button() != 1:
+            return False
+        valid, x, y = event.get_position()
+        native = self.get_native()
+        if not valid or native is None or event.get_surface() != native.get_surface():
+            self._cancel(sequence)
+            return True
+        dx, dy = native.get_surface_transform()
+        valid, point = native.compute_point(self, Graphene.Point().init(x + dx, y + dy))
+        if not valid:
+            self._cancel(sequence)
+            return True
+        if kind in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.BUTTON_PRESS):
+            self._begin(sequence, point.x, point.y)
+        elif kind in (Gdk.EventType.TOUCH_END, Gdk.EventType.BUTTON_RELEASE):
+            self._end(sequence, point.x, point.y)
+        else:
+            self._move(sequence, point.x, point.y)
         return True
 
     def _begin(self, sequence, x, y):

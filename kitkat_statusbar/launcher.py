@@ -1,21 +1,14 @@
 """Fullscreen application drawer and a small, line-preserving dmenu picker."""
 
 import argparse
+import logging
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import threading
 
-import gi
-
-gi.require_version("Gdk", "3.0")
-gi.require_version("Gio", "2.0")
-gi.require_version("Gtk", "3.0")
-gi.require_version("GtkLayerShell", "0.1")
-gi.require_version("Pango", "1.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango
-
+from .gtk_runtime import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango, prepare_window
 from .config import load_config
 from .notifications import request_dismiss_all
 from .power_menu import PowerMenu
@@ -40,16 +33,16 @@ _APP_CSS = """
     color: %(foreground)s; font-weight: bold; font-size: 14px;
     padding: 4px 24px 0; border-bottom: 4px solid %(accent)s;
 }
-.drawer.apps entry.launcher-search, .drawer.apps button {
+.drawer.apps .launcher-search, .drawer.apps button {
     color: %(foreground)s; background: none; box-shadow: none; text-shadow: none;
-    border: 0; border-radius: 0; -gtk-outline-radius: 0;
+    border: 0; border-radius: 0;
     padding: 0; min-height: 0; min-width: 0;
 }
-.drawer.apps entry.launcher-search {
+.drawer.apps .launcher-search {
     margin: 7px 0; padding: 0 6px; border-bottom: 2px solid #666;
 }
-.drawer.apps entry.launcher-search:focus { border-color: %(accent)s; }
-.drawer.apps entry.launcher-search placeholder { color: #bdbdbd; }
+.drawer.apps .launcher-search:focus-within { border-color: %(accent)s; }
+.drawer.apps .launcher-search placeholder { color: #bdbdbd; }
 .drawer.apps button:hover { background: alpha(%(accent)s, 0.16); }
 .drawer.apps button:active { background: alpha(%(accent)s, 0.38); }
 .drawer.apps button:focus { outline: 1px solid %(accent)s; outline-offset: -1px; }
@@ -65,6 +58,13 @@ _APP_CSS = """
 """
 
 
+def _capture_keys(widget, callback, *args):
+    keys = Gtk.EventControllerKey()
+    keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    keys.connect("key-pressed", callback, *args)
+    widget.add_controller(keys)
+
+
 class Drawer:
     def __init__(self, application, config, rows=None, select=None, prompt=None, nth=None, *, compact=False):
         self.application = application
@@ -72,6 +72,7 @@ class Drawer:
         self.nth = nth
         self.result = None
         self.window = Gtk.ApplicationWindow(application=application)
+        prepare_window(self.window)
         self.window.set_title("NiriKat Launcher")
         self.window.set_decorated(False)
         if compact:
@@ -79,11 +80,7 @@ class Drawer:
             self.window.set_resizable(False)
         else:
             self.window.set_default_size(800, 600)
-        visual = self.window.get_screen().get_rgba_visual()
-        if visual is not None:
-            self.window.set_visual(visual)
-        self.window.connect("destroy", lambda *_: application.quit())
-        self.window.connect("key-press-event", self._key)
+        _capture_keys(self.window, self._key)
         self.layer = GtkLayerShell.is_supported()
         if self.layer:
             GtkLayerShell.init_for_window(self.window)
@@ -105,53 +102,55 @@ class Drawer:
         foreground = str(bar.get("foreground", "#f5f5f5"))
         accent = str(bar.get("accent", "#33b5e5"))
         css = ('.drawer { background: rgba(0,0,0,0.86); color: %s; font-family: "%s"; } '
-               '.drawer entry.launcher-search, .drawer button.launcher-close '
-               '{ border-radius: 2px; -gtk-outline-radius: 2px; } '
+               '.drawer .launcher-search, .drawer button.launcher-close '
+               '{ border-radius: 2px; } '
                '.drawer button { color: %s; } .drawer button:focus { outline: 2px solid %s; } '
                '.drawer.compact { background: #262626; border: 1px solid #191919; } '
                '.drawer.compact list { background: transparent; } '
-               '.drawer.compact row { border-bottom: 1px solid #3e3e3e; border-radius: 0; -gtk-outline-radius: 0; } '
+               '.drawer.compact row { border-bottom: 1px solid #3e3e3e; border-radius: 0; } '
                % (foreground, font, foreground, accent))
         if rows is None:
             css += _APP_CSS % {"foreground": foreground, "accent": accent}
-            self.window.get_style_context().add_class("apps")
+            self.window.add_css_class("apps")
         provider = Gtk.CssProvider()
-        provider.load_from_data(css.encode())
-        Gtk.StyleContext.add_provider_for_screen(self.window.get_screen(), provider,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        self.window.get_style_context().add_class("drawer")
+        provider.load_from_string(css)
+        Gtk.StyleContext.add_provider_for_display(self.window.get_display(), provider,
+                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.window.add_css_class("drawer")
         if compact:
-            self.window.get_style_context().add_class("compact")
+            self.window.add_css_class("compact")
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         if rows is not None:
             outer.set_spacing(12)
-            outer.set_border_width(8 if compact else 20)
-        self.window.add(outer)
+            margin = 8 if compact else 20
+            outer.set_margin_start(margin)
+            outer.set_margin_end(margin)
+            outer.set_margin_top(margin)
+            outer.set_margin_bottom(margin)
+        self.window.set_child(outer)
         header = Gtk.Box(spacing=10)
-        outer.pack_start(header, False, False, 0)
-        self.entry = Gtk.SearchEntry()
-        self.entry.get_style_context().add_class("launcher-search")
-        self.entry.set_placeholder_text(prompt or ("Choose an item" if rows is not None else "Search apps"))
+        outer.append(header)
+        placeholder = prompt or ("Choose an item" if rows is not None else "Search apps")
+        self.entry = Gtk.SearchEntry(placeholder_text=placeholder, hexpand=rows is not None)
+        self.entry.add_css_class("launcher-search")
         self.entry.connect("changed", self._refresh)
         self.entry.connect("activate", self._entry_activate)
-        self.entry.connect("key-press-event", self._entry_key)
+        _capture_keys(self.entry, self._entry_key)
         if rows is None:
-            header.get_style_context().add_class("app-header")
-            title = Gtk.Label(label="APPS", halign=Gtk.Align.START)
-            title.get_style_context().add_class("app-title")
-            header.pack_start(title, True, True, 0)
+            header.add_css_class("app-header")
+            title = Gtk.Label(label="APPS", halign=Gtk.Align.START, hexpand=True)
+            title.add_css_class("app-title")
+            header.append(title)
             self.entry.set_width_chars(16)
-        header.pack_start(self.entry, rows is not None, True, 0)
+        header.append(self.entry)
         close = Gtk.Button(label="✕")
-        close.get_style_context().add_class("launcher-close")
+        close.add_css_class("launcher-close")
         close.set_tooltip_text("Close")
         close.set_size_request(48, 48)
         close.connect("clicked", lambda *_: self.window.destroy())
-        header.pack_start(close, False, False, 0)
-        self.error = Gtk.Label()
-        self.error.set_line_wrap(True)
-        self.error.set_no_show_all(True)
-        outer.pack_start(self.error, False, False, 0)
+        header.append(close)
+        self.error = Gtk.Label(wrap=True, visible=False)
+        outer.append(self.error)
         if rows is None:
             self.apps = []
             self.matches = []
@@ -160,20 +159,23 @@ class Drawer:
             self.buttons = {}
             self._layout_pending = False
             self._closed = False
-            self.window.connect("destroy", self._drawer_destroyed)
-            # Don't let the previous grid's minimum size prevent shrinking on rotation.
-            area = Gtk.ScrolledWindow()
-            area.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.EXTERNAL)
-            area.set_kinetic_scrolling(False)
+            self.window.connect("unrealize", self._drawer_destroyed)
+            # Only the empty sizing child contributes to the minimum. The old
+            # grid must not prevent the drawer from shrinking during rotation.
+            area = Gtk.Overlay(vexpand=True)
             area.set_margin_start(12)
             area.set_margin_end(12)
             area.set_margin_top(8)
-            area.connect("size-allocate", self._grid_allocated)
+            sizing = Gtk.DrawingArea()
+            sizing.connect("resize", self._grid_allocated)
+            area.set_child(sizing)
             self.stack = Gtk.Stack()
-            area.add(self.stack)
-            outer.pack_start(area, True, True, 0)
-            outer.pack_start(self._make_pager(), False, False, 0)
-            self.gesture = Gtk.GestureDrag.new(self.stack)
+            area.add_overlay(self.stack)
+            area.set_clip_overlay(self.stack, True)
+            outer.append(area)
+            outer.append(self._make_pager())
+            self.gesture = Gtk.GestureDrag()
+            self.stack.add_controller(self.gesture)
             self.gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
             self._pressed_app = None
             self._drag_active = False
@@ -192,27 +194,29 @@ class Drawer:
             self.listbox = Gtk.ListBox()
             self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
             self.listbox.connect("row-activated", self._row_activated)
-            scroll.add(self.listbox)
-            outer.pack_start(scroll, True, True, 0)
+            scroll.set_child(self.listbox)
+            outer.append(scroll)
             self.select = select
         self._refresh()
-        self.window.show_all()
-        self.entry.grab_focus()
         if rows is None:
-            GLib.timeout_add(30, self._start_app_loading)
+            # Scan desktop entries while GTK initializes the first frame.
+            threading.Thread(target=self._load_apps, daemon=True).start()
+        self.window.present()
+        self.entry.grab_focus()
 
     def _make_pager(self):
         # Reserve one strip even when a search has only one page.
         footer = Gtk.Box(halign=Gtk.Align.CENTER, height_request=48)
-        self.previous = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-        self.next = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.previous = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        self.next = Gtk.Button.new_from_icon_name("go-next-symbolic")
         for button, step, name in ((self.previous, -1, "Previous page"), (self.next, 1, "Next page")):
             button.set_size_request(48, 48)
             button.set_focus_on_click(False)
             button.set_tooltip_text(name)
-            button.get_accessible().set_name(name)
+            button.get_child().set_pixel_size(24)
+            button.update_property([Gtk.AccessibleProperty.LABEL], [name])
             button.connect("clicked", lambda _, delta=step: self._show_page(self.page + delta))
-        footer.add(self.previous)
+        footer.append(self.previous)
         self.dots = []
         # Slide a bounded set of targets along long page lists on narrow displays.
         for slot in range(7):
@@ -221,13 +225,11 @@ class Drawer:
             button.set_focus_on_click(False)
             button.connect("clicked", lambda _, i=slot: self._show_page(self.first_dot + i))
             dot = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
-            dot.get_style_context().add_class("page-dot")
-            button.add(dot)
-            footer.add(button)
+            dot.add_css_class("page-dot")
+            button.set_child(dot)
+            footer.append(button)
             self.dots.append(button)
-        footer.add(self.next)
-        footer.show_all()
-        footer.set_no_show_all(True)
+        footer.append(self.next)
         return footer
 
     def _update_pager(self):
@@ -244,25 +246,24 @@ class Drawer:
                 continue
             name = f"Page {page + 1} of {self.page_count}"
             button.set_tooltip_text(name)
-            button.get_accessible().set_name(name)
-            style = button.get_child().get_style_context()
+            button.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            dot = button.get_child()
             if page == self.page:
-                style.add_class("current")
+                dot.add_css_class("current")
             else:
-                style.remove_class("current")
+                dot.remove_css_class("current")
 
     def _drawer_destroyed(self, *_):
         self._closed = True
 
-    def _start_app_loading(self):
-        if not self._closed:
-            threading.Thread(target=self._load_apps, daemon=True).start()
-        return False
-
     def _load_apps(self):
         try:
-            apps = sorted((app for app in Gio.AppInfo.get_all() if app.should_show()),
-                          key=lambda app: app.get_display_name().casefold())
+            apps = []
+            for app in Gio.AppInfo.get_all():
+                if app.should_show():
+                    name = app.get_display_name()
+                    apps.append((name.casefold(), name, app))
+            apps.sort(key=lambda entry: entry[0])
         except Exception as error:
             GLib.idle_add(self._app_load_failed, str(error))
             return
@@ -271,7 +272,7 @@ class Drawer:
     def _app_load_failed(self, message):
         if not self._closed:
             self.error.set_text(message)
-            self.error.show()
+            self.error.set_visible(True)
         return False
 
     def _apps_loaded(self, apps):
@@ -289,7 +290,7 @@ class Drawer:
     def _refresh(self, *_):
         query = self.entry.get_text().casefold()
         if self.rows is not None:
-            for child in self.listbox.get_children():
+            while (child := self.listbox.get_row_at_index(0)) is not None:
                 self.listbox.remove(child)
             selected = None
             for row in self.rows:
@@ -304,21 +305,20 @@ class Drawer:
                 label.set_margin_end(12)
                 label.set_margin_top(10)
                 label.set_margin_bottom(10)
-                item.add(label)
-                self.listbox.add(item)
+                item.set_child(label)
+                self.listbox.append(item)
                 matches = self.select is not None and self.select in (row.decode("utf-8", errors="replace"), text)
                 if selected is None or matches:
                     selected = item
                     if matches:
                         self.select = None
-            self.listbox.show_all()
             if selected:
                 self.listbox.select_row(selected)
             return
-        self.matches = [app for app in self.apps if query in app.get_display_name().casefold()]
+        self.matches = [(name, app) for folded, name, app in self.apps if query in folded]
         self._reset_pages()
 
-    def _grid_allocated(self, area, _allocation):
+    def _grid_allocated(self, area, _width, _height):
         # Defer changing the stack's children until GTK finishes allocating them.
         if not self._layout_pending:
             self._layout_pending = True
@@ -328,11 +328,11 @@ class Drawer:
         self._layout_pending = False
         if self._closed:
             return False
-        rect = area.get_allocation()
-        if rect.width <= 1 or rect.height <= 1:
+        width, height = area.get_width(), area.get_height()
+        if width <= 1 or height <= 1:
             return False
-        columns = max(1, rect.width // _CELL_WIDTH)
-        page_size = columns * max(1, rect.height // _CELL_HEIGHT)
+        columns = max(1, width // _CELL_WIDTH)
+        page_size = columns * max(1, height // _CELL_HEIGHT)
         if (columns, page_size) == (self.columns, self.page_size):
             return False
         # Keep the focused app (or the first visible one) on screen after reflow.
@@ -348,7 +348,7 @@ class Drawer:
     def _reset_pages(self, anchor=0, focus=False):
         self._drag_cancel()
         self.buttons.clear()
-        for child in self.stack.get_children():
+        while (child := self.stack.get_first_child()) is not None:
             self.stack.remove(child)
         self.page_count = (len(self.matches) + self.page_size - 1) // self.page_size if self.page_size else 0
         if not self.page_count:
@@ -362,26 +362,26 @@ class Drawer:
         start = page * self.page_size
         grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
         page_buttons = []
-        for index, app in enumerate(self.matches[start:start + self.page_size]):
+        for index, (name, app) in enumerate(self.matches[start:start + self.page_size]):
             button = Gtk.Button(hexpand=True, vexpand=True)
-            button.get_style_context().add_class("app-button")
-            button.set_tooltip_text(app.get_display_name())
+            button.add_css_class("app-button")
+            button.set_tooltip_text(name)
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
             icon = app.get_icon()
             if icon:
-                image = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.DIALOG)
+                image = Gtk.Image.new_from_gicon(icon)
             else:
-                image = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
+                image = Gtk.Image.new_from_icon_name("application-x-executable")
             image.set_pixel_size(_ICON_SIZE)
-            box.pack_start(image, False, False, 0)
-            label = Gtk.Label(label=app.get_display_name())
+            box.append(image)
+            label = Gtk.Label(label=name)
             label.set_single_line_mode(True)
             label.set_ellipsize(Pango.EllipsizeMode.END)
             label.set_max_width_chars(14)
-            box.pack_start(label, False, False, 0)
-            button.add(box)
+            box.append(label)
+            button.set_child(box)
             button.connect("clicked", self._launch, app)
-            button.connect("key-press-event", self._grid_key, start + index)
+            _capture_keys(button, self._grid_key, start + index)
             grid.attach(button, index % self.columns, index // self.columns, 1, 1)
             page_buttons.append(button)
         # GTK collapses empty tracks. One spacer per missing row or column is enough.
@@ -392,7 +392,6 @@ class Drawer:
             grid.attach(Gtk.Box(), 0, row, 1, 1)
         self.buttons[page] = page_buttons
         self.stack.add_named(grid, str(page))
-        grid.show_all()
 
     def _show_page(self, page, focus=False, index=0):
         if not self.page_count:
@@ -410,10 +409,11 @@ class Drawer:
         if focus:
             self.buttons[page][min(index, len(self.buttons[page]) - 1)].grab_focus()
 
-    def _drag_begin(self, gesture, _x, _y):
-        event = gesture.get_last_event(gesture.get_current_sequence())
-        target = Gtk.get_event_widget(event) if event is not None else None
-        self._pressed_app = target if isinstance(target, Gtk.Button) else None
+    def _drag_begin(self, gesture, x, y):
+        target = self.stack.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while target is not None and target != self.stack and not isinstance(target, Gtk.Button):
+            target = target.get_parent()
+        self._pressed_app = target if target in self.buttons.get(self.page, ()) else None
         # GtkButton claims its press before a drag can cross a threshold.
         # Claim in capture instead; a short release activates the same button.
         self._drag_active = gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -434,11 +434,11 @@ class Drawer:
         if abs(dx) > 60 and abs(dx) > abs(dy):
             self._show_page(self.page + (1 if dx < 0 else -1))
         elif button is not None and button.get_mapped() and max(abs(dx), abs(dy)) <= 12:
-            button.clicked()
+            button.emit("clicked")
 
-    def _grid_key(self, widget, event, index):
+    def _grid_key(self, _keys, keyval, _code, _state, index):
         delta = {Gdk.KEY_Left: -1, Gdk.KEY_Right: 1,
-                 Gdk.KEY_Up: -self.columns, Gdk.KEY_Down: self.columns}.get(event.keyval)
+                 Gdk.KEY_Up: -self.columns, Gdk.KEY_Down: self.columns}.get(keyval)
         if delta is None:
             return False
         target = max(0, min(index + delta, len(self.matches) - 1))
@@ -446,8 +446,8 @@ class Drawer:
         self._show_page(page, True, slot)
         return True
 
-    def _entry_key(self, widget, event):
-        if event.keyval == Gdk.KEY_Down:
+    def _entry_key(self, _keys, keyval, _code, _state):
+        if keyval == Gdk.KEY_Down:
             if self.rows is None:
                 self._show_page(self.page, True)
             else:
@@ -457,20 +457,21 @@ class Drawer:
             return True
         return False
 
-    def _key(self, widget, event):
-        if event.keyval == Gdk.KEY_Escape:
+    def _key(self, _keys, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
             self.window.destroy()
             return True
-        if self.rows is None and event.keyval in (Gdk.KEY_Page_Up, Gdk.KEY_Page_Down):
-            self._show_page(self.page + (1 if event.keyval == Gdk.KEY_Page_Down else -1),
-                            not self.entry.has_focus())
+        if self.rows is None and keyval in (Gdk.KEY_Page_Up, Gdk.KEY_Page_Down):
+            focus = self.window.get_focus()
+            searching = focus == self.entry or (focus is not None and focus.is_ancestor(self.entry))
+            self._show_page(self.page + (1 if keyval == Gdk.KEY_Page_Down else -1), not searching)
             return True
         return False
 
     def _entry_activate(self, *_):
         if self.rows is None:
             if self.buttons:
-                self.buttons[self.page][0].clicked()
+                self.buttons[self.page][0].emit("clicked")
         else:
             row = self.listbox.get_selected_row()
             if row:
@@ -483,18 +484,19 @@ class Drawer:
     def _launch(self, button, app):
         try:
             context = Gdk.Display.get_default().get_app_launch_context()
-            context.set_timestamp(Gtk.get_current_event_time())
+            context.set_timestamp(Gdk.CURRENT_TIME)
             if not app.launch([], context):
                 raise RuntimeError("The application did not start")
         except (GLib.Error, RuntimeError) as error:
             self.error.set_text(str(error))
-            self.error.show()
+            self.error.set_visible(True)
             return
         self.window.destroy()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="NiriKat app drawer, picker and power menu")
+    parser.add_argument("-d", "--debug", action="store_true", help="report the window renderer on stderr")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parent.parent / "config.toml")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dmenu", action="store_true", help="pick one line of input")
@@ -508,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--select")
     parser.add_argument("--prompt")
     args = parser.parse_args(argv)
+    if args.debug:
+        logging.basicConfig(level=logging.DEBUG)
     if not args.dmenu and (args.compact or args.toggle or args.with_nth is not None
                            or args.select is not None or args.prompt is not None):
         parser.error("--compact, --toggle, --with-nth, --select and --prompt require --dmenu")

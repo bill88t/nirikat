@@ -5,15 +5,8 @@ from __future__ import annotations
 import os
 import logging
 
-import gi
-
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-gi.require_version("Gio", "2.0")
-gi.require_version("GObject", "2.0")
-gi.require_version("GdkPixbuf", "2.0")
-gi.require_version("DbusmenuGtk3", "0.4")
-from gi.repository import DbusmenuGtk3, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
+from .gtk_runtime import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
+from .tray_menu import TrayMenu
 
 WATCHER_NAMES = (
     "org.kde.StatusNotifierWatcher",
@@ -187,6 +180,8 @@ def split_item_address(address: str) -> tuple[str, str]:
 class StatusNotifierTray(Gtk.Box):
     """Display named SNI icons and forward primary/context activations."""
 
+    __gsignals__ = {"items-changed": (GObject.SignalFlags.RUN_FIRST, None, ())}
+
     def __init__(self) -> None:
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         self.connection = None
@@ -195,6 +190,9 @@ class StatusNotifierTray(Gtk.Box):
         self.properties = None
         self.items: dict[str, Gtk.Widget] = {}
         self._pending: dict[str, Gio.Cancellable] = {}
+        self._stopped = False
+        self._host_name = None
+        self._watcher_handler = 0
         self._connect()
 
     def _connect(self) -> None:
@@ -221,7 +219,7 @@ class StatusNotifierTray(Gtk.Box):
                 "org.kde.StatusNotifierWatcher",
                 None,
             )
-            self.watcher.connect("g-signal", self._on_watcher_signal)
+            self._watcher_handler = self.watcher.connect("g-signal", self._on_watcher_signal)
             logger.debug("connected to external watcher signals")
             self.properties = Gio.DBusProxy.new_sync(
                 self.connection,
@@ -233,6 +231,7 @@ class StatusNotifierTray(Gtk.Box):
                 None,
             )
             host_name = f"org.kde.StatusNotifierHost-{os.getpid()}-KitKatStatusBar"
+            self._host_name = host_name
             logger.debug("requesting external host name %s", host_name)
             self.connection.call_sync(
                 "org.freedesktop.DBus",
@@ -254,9 +253,8 @@ class StatusNotifierTray(Gtk.Box):
                 None,
             )
             self._load_registered()
-        except (GLib.Error, TypeError):
-            self.connection = None
-            self.watcher = None
+        except (GLib.Error, TypeError) as error:
+            logger.warning("external tray watcher setup failed: %s", error)
 
     def _load_registered(self) -> None:
         if self.watcher is None:
@@ -287,7 +285,7 @@ class StatusNotifierTray(Gtk.Box):
 
     def _add_item(self, address: str) -> None:
         logger.debug("adding tray item %s", address)
-        if address in self.items or address in self._pending or self.connection is None:
+        if self._stopped or address in self.items or address in self._pending or self.connection is None:
             logger.debug("skipping tray item %s (already present or pending, or no connection)", address)
             return
         try:
@@ -319,25 +317,28 @@ class StatusNotifierTray(Gtk.Box):
         logger.debug("created SNI proxy for %s", address)
 
         image = Gtk.Image()
+        image.set_pixel_size(16)
         button = Gtk.Button()
-        button.set_relief(Gtk.ReliefStyle.NONE)
-        button.add(image)
+        button.add_css_class("flat")
+        button.set_child(image)
         button.tray_image = image
         button.tray_proxy = proxy
         button.tray_refresh_serial = 0
-        proxy.connect("g-signal", self._item_signal, address)
-        proxy.connect("g-properties-changed", self._item_properties_changed, address)
-        theme = Gtk.IconTheme.get_default()
-        theme_handler = theme.connect("changed", self._theme_changed, address)
-        button.connect("destroy", lambda _button: theme.disconnect(theme_handler))
+        button.tray_proxy_handlers = [proxy.connect("g-signal", self._item_signal, address),
+                                      proxy.connect("g-properties-changed", self._item_properties_changed, address)]
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        button.tray_theme = theme
+        button.tray_theme_handler = theme.connect("changed", self._theme_changed, address)
         self._menu_for_item(button, proxy)
-        button.connect("clicked", self._activate, proxy, "Activate")
-        button.connect("button-press-event", self._tray_button_press, proxy)
-        self.pack_start(button, False, False, 0)
+        button.connect("clicked", self._primary_activate, proxy)
+        gesture = Gtk.GestureClick.new()
+        gesture.set_button(3)
+        gesture.connect("pressed", self._secondary_activate)
+        button.add_controller(gesture)
         self.items[address] = button
         self._render_item(button, proxy)
-        logger.debug("packed tray item widget %s; showing it", address)
-        button.show_all()
+        self.append(button)
+        self.emit("items-changed")
         logger.debug("tray item widget ready: %s", address)
 
     def _item_signal(self, proxy, _sender, signal, _parameters, address: str) -> None:
@@ -404,13 +405,14 @@ class StatusNotifierTray(Gtk.Box):
         if attention and not name and not pixmaps:
             name, pixmaps = prop("IconName", ""), prop("IconPixmap", [])
         image = button.tray_image
-        theme = Gtk.IconTheme.get_default()
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
         if name and theme.has_icon(name):
-            image.set_from_icon_name(name, Gtk.IconSize.MENU)
+            image.set_from_icon_name(name)
             return
         if name and os.path.isabs(name):
             try:
-                image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(name, 16, 16, True))
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(name, 16, 16, True)
+                image.set_from_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
                 return
             except GLib.Error:
                 pass
@@ -420,25 +422,23 @@ class StatusNotifierTray(Gtk.Box):
             item_theme.set_search_path([path] + list(theme.get_search_path()))
             settings = Gtk.Settings.get_default()
             if settings is not None:
-                item_theme.set_custom_theme(settings.get_property("gtk-icon-theme-name"))
+                item_theme.set_theme_name(settings.get_property("gtk-icon-theme-name"))
             try:
-                image.set_from_pixbuf(item_theme.load_icon(name, 16, Gtk.IconLookupFlags.FORCE_SIZE))
-                return
+                if item_theme.has_icon(name):
+                    image.set_from_paintable(item_theme.lookup_icon(name, None, 16, 1, Gtk.TextDirection.NONE, Gtk.IconLookupFlags.FORCE_REGULAR))
+                    return
             except GLib.Error:
                 pass
         valid = [(w, h, data) for w, h, data in pixmaps
                  if 0 < w <= 1024 and 0 < h <= 1024 and len(data) == w * h * 4]
         if valid:
             width, height, data = min(valid, key=lambda p: abs(max(p[0], p[1]) - 16))
-            argb = bytes(data)
-            rgba = bytearray(len(argb))
-            rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = argb[1::4], argb[2::4], argb[3::4], argb[0::4]
-            pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(
-                GLib.Bytes.new(bytes(rgba)), GdkPixbuf.Colorspace.RGB, True, 8, width, height, width * 4,
-            )
-            image.set_from_pixbuf(pixbuf.scale_simple(16, 16, GdkPixbuf.InterpType.BILINEAR))
+            # SNI sends unpremultiplied ARGB in network byte order.
+            image.set_from_paintable(Gdk.MemoryTexture.new(
+                width, height, Gdk.MemoryFormat.A8R8G8B8, GLib.Bytes.new(bytes(data)), width * 4,
+            ))
             return
-        image.set_from_icon_name("application-x-executable", Gtk.IconSize.MENU)
+        image.set_from_icon_name("application-x-executable")
 
     @staticmethod
     def _activate(_button: Gtk.Button, proxy: Gio.DBusProxy, method: str) -> None:
@@ -453,27 +453,33 @@ class StatusNotifierTray(Gtk.Box):
         path = value.get_string() if value is not None else "/"
         current = getattr(button, "tray_menu", None)
         if current is not None and button.tray_menu_path != path:
-            current.destroy()
+            current.stop()
             button.tray_menu = None
             current = None
         if current is None and path != "/":
-            current = DbusmenuGtk3.Menu.new(proxy.get_name(), path)
-            current.attach_to_widget(button, None)
+            current = TrayMenu(button, proxy.get_name(), path)
             button.tray_menu = current
             button.tray_menu_path = path
         return current
 
-    def _tray_button_press(self, button: Gtk.Button, event: Gdk.EventButton, proxy: Gio.DBusProxy) -> bool:
+    def _primary_activate(self, button, proxy) -> None:
         menu = self._menu_for_item(button, proxy)
         item_is_menu = proxy.get_cached_property("ItemIsMenu")
         primary_menu = item_is_menu is None or item_is_menu.get_boolean()
-        if menu is not None and (event.button == 3 or (event.button == 1 and primary_menu)):
-            menu.popup_at_widget(button, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, event)
-            return True
-        if event.button == 3:
+        if menu is not None and primary_menu:
+            menu.popup()
+        else:
+            self._activate(button, proxy, "Activate")
+
+    def _secondary_activate(self, gesture, _presses, _x, _y) -> None:
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        button = gesture.get_widget()
+        proxy = button.tray_proxy
+        menu = self._menu_for_item(button, proxy)
+        if menu is not None:
+            menu.popup()
+        else:
             self._activate(button, proxy, "ContextMenu")
-            return True
-        return False
 
     def _remove_item(self, address: str) -> None:
         cancellable = self._pending.pop(address, None)
@@ -481,4 +487,30 @@ class StatusNotifierTray(Gtk.Box):
             cancellable.cancel()
         button = self.items.pop(address, None)
         if button is not None:
-            button.destroy()
+            menu = getattr(button, "tray_menu", None)
+            if menu is not None:
+                menu.stop()
+            button.tray_theme.disconnect(button.tray_theme_handler)
+            for handler in button.tray_proxy_handlers:
+                button.tray_proxy.disconnect(handler)
+            self.remove(button)
+            self.emit("items-changed")
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        for address in list(self._pending):
+            self._remove_item(address)
+        for address in list(self.items):
+            self._remove_item(address)
+        if self.watcher_service is not None:
+            self.watcher_service.stop()
+        if self.watcher is not None and self._watcher_handler:
+            self.watcher.disconnect(self._watcher_handler)
+            self._watcher_handler = 0
+        if self.connection is not None and self._host_name:
+            self.connection.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                 "ReleaseName", GLib.Variant("(s)", (self._host_name,)),
+                                 Gio.DBusCallFlags.NONE, 1500, None, None, None)
+        self.watcher = self.properties = self.watcher_service = self.connection = None

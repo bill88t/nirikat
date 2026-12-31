@@ -10,13 +10,9 @@ import select
 import signal
 import stat
 
-import gi
 from setproctitle import setproctitle
 
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
+from .gtk_runtime import GLib, Gtk, GtkLayerShell, prepare_window
 
 from .config import load_config
 from .keyboard_input import KeyboardInput
@@ -28,12 +24,11 @@ class Keyboard:
         self.options = options
         self.active = False
         self.partial = b""
-        window = self.window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.loop = GLib.MainLoop()
+        window = self.window = Gtk.Window()
+        prepare_window(window, release_hidden=True)
         window.set_name("nirikat-keyboard")
         window.set_decorated(False)
-        window.set_resizable(False)
-        window.set_accept_focus(False)
-        window.set_focus_on_map(False)
         GtkLayerShell.init_for_window(window)
         GtkLayerShell.set_namespace(window, "nirikat-keyboard")
         # The OVERLAY navbar reserves the outer edge first. Reserve only our
@@ -44,26 +39,39 @@ class Keyboard:
             GtkLayerShell.set_anchor(window, edge, True)
         GtkLayerShell.auto_exclusive_zone_enable(window)
         window.connect("map", self._resize)
-        window.connect("destroy", lambda *_: Gtk.main_quit())
-        window.get_screen().connect("monitors-changed", self._resize)
+        window.connect("close-request", self._close_request)
+        self.monitors = window.get_display().get_monitors()
+        self.monitors_handler = self.monitors.connect("items-changed", self._resize)
+        self.monitor = None
+        self.monitor_handler = None
         self.view = KeyboardView(options, self._send, self.hide)
-        window.add(self.view)
-        self.view.show_all()
+        window.set_child(self.view)
         self.input = KeyboardInput(self._activation)
+
+    def _close_request(self, *_args):
+        self.loop.quit()
+        return True
 
     def _resize(self, *_args) -> None:
         display = self.window.get_display()
-        native = self.window.get_window()
-        monitor = display.get_monitor_at_window(native) if native else None
-        monitor = monitor or display.get_primary_monitor() or display.get_monitor(0)
+        surface = self.window.get_surface()
+        monitor = display.get_monitor_at_surface(surface) if surface else None
+        monitor = monitor or self.monitors.get_item(0)
         if monitor is None:
             return
+        if monitor != self.monitor:
+            if self.monitor is not None and self.monitor_handler is not None:
+                self.monitor.disconnect(self.monitor_handler)
+            self.monitor = monitor
+            self.monitor_handler = monitor.connect("notify::geometry", self._resize)
         geom = monitor.get_geometry()
         if min(geom.width, geom.height) <= 1:
             return
         height = self.options["landscape_height" if geom.width > geom.height else "height"]
         limit = int(geom.height * self.options["max_height_percent"] / 100)
-        self.window.set_size_request(-1, max(1, min(height, limit)))
+        height = max(1, min(height, limit))
+        self.window.set_size_request(-1, height)
+        self.window.set_default_size(-1, height)
 
     def _send(self, key: str, modifiers: tuple = ()) -> None:
         if self.window.get_mapped():
@@ -85,13 +93,13 @@ class Keyboard:
         if visible:
             self._resize()
             first_map = not self.window.get_realized()
-            self.window.show()
+            self.window.set_visible(True)
             if first_map:
                 # Unlike later shows, the initial map has no redraw from reset().
                 GLib.idle_add(self._redraw_first_map)
         else:
             self.view.reset()
-            self.window.hide()
+            self.window.set_visible(False)
 
     def _redraw_first_map(self) -> bool:
         if self.view.get_mapped():
@@ -100,7 +108,7 @@ class Keyboard:
 
     def _control(self, _source, condition) -> bool:
         if condition & (GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL):
-            Gtk.main_quit()
+            self.loop.quit()
             return GLib.SOURCE_REMOVE
         try:
             data = os.read(0, 4096)
@@ -109,7 +117,7 @@ class Keyboard:
         except OSError:
             data = b""
         if not data:
-            Gtk.main_quit()
+            self.loop.quit()
             return GLib.SOURCE_REMOVE
         lines = (self.partial + data).split(b"\n")
         self.partial = lines.pop()
@@ -127,13 +135,19 @@ class Keyboard:
 
     def run(self) -> None:
         os.set_blocking(0, False)
-        GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT,
-                          GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL, self._control)
+        watch = GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT,
+                                 GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL, self._control)
         try:
-            Gtk.main()
+            self.loop.run()
         finally:
             self.view.reset()
             self.input.close()
+            if GLib.MainContext.default().find_source_by_id(watch):
+                GLib.source_remove(watch)
+            self.monitors.disconnect(self.monitors_handler)
+            if self.monitor is not None and self.monitor_handler is not None:
+                self.monitor.disconnect(self.monitor_handler)
+            self.window.destroy()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,14 +155,19 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     parser = argparse.ArgumentParser(description="NiriKat navbar keyboard")
     parser.add_argument("--config", type=Path, default=Path("/etc/kitkat-statusbar/config.toml"))
+    parser.add_argument("-d", "--debug", action="store_true", help="report renderer and keyboard diagnostics")
     args = parser.parse_args(argv)
+    if args.debug:
+        logging.basicConfig(level=logging.DEBUG)
     if not stat.S_ISFIFO(os.fstat(0).st_mode):
         parser.error("requires the navbar control pipe on stdin")
     try:
         config = load_config(args.config)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    Gtk.init(None)
+    Gtk.init()
+    if not GtkLayerShell.is_supported():
+        parser.error("a Wayland compositor with layer-shell support is required")
     # A quick navbar off/on can close this session during GTK startup.
     lease = select.poll()
     lease.register(0, select.POLLHUP | select.POLLERR)
