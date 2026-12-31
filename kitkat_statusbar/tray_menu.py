@@ -27,7 +27,8 @@ class TrayMenu:
         popover = Gtk.Popover()
         popover.add_css_class("tray-menu")
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
-                                    max_content_height=480, propagate_natural_height=True)
+                                    max_content_height=480, propagate_natural_height=True,
+                                    propagate_natural_width=True)
         popover.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         scroll.set_child(popover.rows)
         popover.set_child(scroll)
