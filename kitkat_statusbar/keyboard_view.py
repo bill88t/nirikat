@@ -7,6 +7,9 @@ from .gtk_runtime import Gdk, GLib, Graphene, Gsk, Gtk, Pango
 
 from . import keyboard_layouts
 
+_SHORTCUTS = ("Control", "Alt", "Super")
+_MODIFIERS = (*_SHORTCUTS, "shift")
+
 
 @dataclass
 class _Touch:
@@ -19,7 +22,8 @@ class _Touch:
     action_timer: object = None
     lease_timer: object = None
     used: bool = False
-    repeated: bool = False
+    # None until auto-repeat starts; one-shot modifiers apply to the whole press.
+    repeat_latch: frozenset | None = None
     alternatives: str = ""
     selected: int = 0
     swiped: bool = False
@@ -28,7 +32,7 @@ class _Touch:
 class KeyboardView(Gtk.Widget):
     """Draw keys and translate independent touch sequences into send calls."""
 
-    def __init__(self, options, send, hide):
+    def __init__(self, options, send):
         super().__init__()
         defaults = {"layouts": ["en", "el"], "font": "Roboto", "font_size": 24,
                     "key_gap": 4, "background": "#000000", "key_background": "#222222",
@@ -40,12 +44,10 @@ class KeyboardView(Gtk.Widget):
         self.options = {**defaults, **options}
         self._interaction_timeout_ms = max(1, min(5000, int(options.get("interaction_timeout_ms", 5000))))
         self._send = send
-        self._hide = hide
         self._languages = [lang for lang in self.options["layouts"] if lang in keyboard_layouts.LETTERS] or ["en"]
         self._language_index = 0
         self._purpose = "normal"
         self._mode = "letters"
-        self._shift = False
         self._caps = False
         self._last_shift = 0.0
         self._latched = set()
@@ -69,9 +71,7 @@ class KeyboardView(Gtk.Widget):
         self.reset()
         self._purpose = purpose
         self._mode = "numeric" if purpose in ("number", "phone") else "letters"
-        self._shift = self._caps = False
-        self._last_shift = 0.0
-        self._latched.clear()
+        self._caps = False
         self.queue_draw()
 
     def reset(self):
@@ -80,7 +80,6 @@ class KeyboardView(Gtk.Widget):
             self._cancel_timers(touch)
         self._touches.clear()
         self._latched.clear()
-        self._shift = False
         self._last_shift = 0.0
         self.queue_draw()
 
@@ -168,6 +167,12 @@ class KeyboardView(Gtk.Widget):
         font.set_absolute_size(max(1, size) * Pango.SCALE)
         layout.set_font_description(font)
         layout.set_single_paragraph_mode(True)
+        # A truncated F10 or PgUp is ambiguous on a narrow portrait output.
+        if len(label) > 1:
+            natural, _ = layout.get_pixel_size()
+            if natural and natural > width - 2:
+                font.set_absolute_size(max(1, size * (width - 2) / natural) * Pango.SCALE)
+                layout.set_font_description(font)
         layout.set_width(max(0, int(width * Pango.SCALE)))
         layout.set_ellipsize(Pango.EllipsizeMode.END)
         layout.set_alignment(Pango.Alignment.CENTER)
@@ -177,29 +182,43 @@ class KeyboardView(Gtk.Widget):
         snapshot.append_layout(layout, self._color(color))
         snapshot.restore()
 
-    def _upper(self):
-        return self._caps or self._shift or any(t.key and t.key.value == "shift" for t in self._touches.values())
+    def _modifiers(self):
+        return self._latched | {t.key.value for t in self._touches.values()
+                                if t.key and t.key.value in _MODIFIERS}
 
-    def _display(self, key):
-        if key.kind == "text" and self._mode == "letters" and self._upper():
-            return key.label.upper()
-        return key.label
+    def _upper(self, modifiers):
+        return ("shift" in modifiers) != (self._caps and modifiers.isdisjoint(_SHORTCUTS))
+
+    def _display(self, key, modifiers=None):
+        if key.kind != "text" or self._mode != "letters":
+            return key.label
+        if modifiers is None:
+            modifiers = self._modifiers()
+        label = key.shortcut if key.shortcut and not modifiers.isdisjoint(_SHORTCUTS) else key.label
+        if "shift" in modifiers and label in keyboard_layouts.SHIFT_SYMBOLS:
+            return keyboard_layouts.SHIFT_SYMBOLS[label]
+        return label.upper() if self._upper(modifiers) else label
 
     def do_snapshot(self, snapshot):
         width, height = self.get_allocated_width(), self.get_allocated_height()
         self._box(snapshot, "background", 0, 0, width, height)
         pressed = [t.key for t in self._touches.values() if t.key]
+        repeating = {name for t in self._touches.values() for name in (t.repeat_latch or ())}
+        modifiers = self._modifiers()
         for key, _x, _y, _w, _h, x, y, w, h in self._geometry():
-            active = any(key is item for item in pressed) or (key.value == "shift" and (self._shift or self._caps)) or key.value in self._latched
+            active = (any(key is item for item in pressed) or key.value in self._latched or key.value in repeating
+                      or (key.value == "caps" and self._caps))
             self._box(snapshot, "accent" if active else "key_background" if key.kind == "text" else "modifier_background", x, y, w, h)
             size = min(float(self.options["font_size"]), h * 0.55)
-            if len(key.label) > 2:
+            if len(key.label) > 1 and key.kind == "action":
                 size *= 0.7
-            self._label(snapshot, self._display(key), x, y, w, h, size)
-            if key.alternatives:
-                self._label(snapshot, "·", x + w * .68, y, w * .28, h * .3, max(8, size * .5), "secondary")
-            if key.value == "shift" and self._caps:
-                self._box(snapshot, "foreground", x + w * .3, y + h * .78, w * .4, max(1, h * .035))
+            label = self._display(key, modifiers)
+            self._label(snapshot, label, x, y, w, h, size)
+            hint = "·" if key.alternatives and modifiers.isdisjoint(_SHORTCUTS) else ""
+            if self._mode == "letters" and "shift" not in modifiers:
+                hint = keyboard_layouts.SHIFT_SYMBOLS.get(label, hint)
+            if hint:
+                self._label(snapshot, hint, x + w * .68, y, w * .28, h * .35, max(8, size * .55), "secondary")
         # Previews are painted last, so they can cover neighboring keys without
         # creating a separate focusable surface.
         for touch in self._touches.values():
@@ -235,14 +254,20 @@ class KeyboardView(Gtk.Widget):
         if not rect:
             return
         x, y, cell, height = rect
+        upper = self._upper(self._modifiers())
         for index, value in enumerate(touch.alternatives):
             self._box(snapshot, "accent" if index == touch.selected else "modifier_background", x + index * cell, y, cell, height)
-            if self._upper():
+            if upper:
                 value = value.upper()
             self._label(snapshot, value, x + index * cell, y, cell, height,
                         min(float(self.options["font_size"]), height * .55))
 
-    def _event(self, _controller, event):
+    def _event(self, controller, event):
+        # PyGObject can pass None for the legacy signal's GdkEvent argument.
+        if event is None:
+            event = controller.get_current_event()
+            if event is None:
+                return False
         kind = event.get_event_type()
         touch = kind in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.TOUCH_UPDATE,
                          Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL)
@@ -290,9 +315,9 @@ class KeyboardView(Gtk.Widget):
 
     def _arm(self, sequence, touch):
         key = touch.key
-        if key.alternatives and self._mode == "letters":
+        if key.alternatives and self._modifiers().isdisjoint(_SHORTCUTS):
             touch.action_timer = GLib.timeout_add(max(1, int(self.options["long_press_ms"])), self._long_press, sequence, touch)
-        elif key.value in ("BackSpace", "Left", "Right", "Up", "Down"):
+        elif key.value in ("BackSpace", "Delete", "Left", "Right", "Up", "Down", "Page_Up", "Page_Down"):
             touch.action_timer = GLib.timeout_add(max(1, int(self.options["repeat_delay_ms"])), self._repeat_start, sequence, touch)
 
     def _long_press(self, sequence, touch):
@@ -308,8 +333,8 @@ class KeyboardView(Gtk.Widget):
         touch.action_timer = None
         self._expire_touches()
         if self._touches.get(sequence) is touch and touch.key:
-            self._emit(touch.key.value, touch)
-            touch.repeated = True
+            touch.repeat_latch = frozenset(self._latched)
+            self._emit(touch)
             if self._touches.get(sequence) is touch:
                 touch.action_timer = GLib.timeout_add(max(1, int(self.options["repeat_interval_ms"])), self._repeat, sequence, touch)
         return GLib.SOURCE_REMOVE
@@ -319,7 +344,7 @@ class KeyboardView(Gtk.Widget):
         self._expire_touches()
         if self._touches.get(sequence) is not touch or not touch.key:
             return GLib.SOURCE_REMOVE
-        self._emit(touch.key.value, touch)
+        self._emit(touch)
         if self._touches.get(sequence) is not touch:
             return GLib.SOURCE_REMOVE
         touch.action_timer = source
@@ -340,12 +365,12 @@ class KeyboardView(Gtk.Widget):
         elif touch.key and touch.key.kind == "space" and abs(x - touch.start_x) > max(35, self.get_allocated_width() * .08):
             touch.swiped = True
             self._cancel_action_timer(touch)
-        elif not touch.swiped and (not touch.key or touch.key.value not in ("shift", "Control", "Alt")):
+        elif not touch.swiped and (not touch.key or touch.key.value not in _MODIFIERS):
             key = self._hit(x, y)
             if key is not touch.key:
                 self._cancel_action_timer(touch)
                 touch.key = key
-                touch.repeated = False
+                touch.repeat_latch = None
                 if key:
                     self._arm(sequence, touch)
         self.queue_draw()
@@ -372,12 +397,8 @@ class KeyboardView(Gtk.Widget):
         key = touch.key
         if touch.swiped:
             self._change_language(1 if x > touch.start_x else -1)
-        elif key and not touch.repeated:
-            if touch.alternatives:
-                value = touch.alternatives[touch.selected]
-                self._emit(value.upper() if self._upper() else value, touch)
-            else:
-                self._activate(key, touch)
+        elif key and touch.repeat_latch is None:
+            self._activate(key, touch)
         self.queue_draw()
 
     def _change_language(self, direction=1):
@@ -387,55 +408,50 @@ class KeyboardView(Gtk.Widget):
 
     def _activate(self, key, touch):
         value = key.value
-        if value == "shift":
-            if not touch.used:
+        if value in _MODIFIERS:
+            if touch.used:
+                return
+            if value == "shift":
                 now = time.monotonic()
-                if self._caps:
-                    self._caps = self._shift = False
-                    self._last_shift = 0.0
-                elif self._shift and (now - self._last_shift) * 1000 <= int(self.options["double_tap_ms"]):
-                    self._caps, self._shift = True, False
-                    self._last_shift = 0.0
-                else:
-                    self._shift = not self._shift
-                    self._last_shift = now if self._shift else 0.0
-        elif value in ("Control", "Alt"):
-            if not touch.used:
-                if value in self._latched:
-                    self._latched.remove(value)
-                else:
-                    self._latched.add(value)
+                if value in self._latched and (now - self._last_shift) * 1000 <= self.options["double_tap_ms"]:
+                    self._caps = not self._caps
+                self._last_shift = now
+            self._latched.symmetric_difference_update({value})
+        elif value == "caps":
+            self._caps = not self._caps
+            self._latched.discard("shift")
         elif value == "language":
             self._change_language()
         elif value in ("symbols", "more", "letters"):
             self.reset()
             self._mode = value
-        elif value == "hide":
-            self.reset()
-            self._hide()
-        elif key.kind in ("text", "space"):
-            if key.kind == "text" and self._mode == "letters" and self._upper():
-                value = value.upper()
-            self._emit(value, touch)
         else:
-            self._emit(value, touch)
+            self._emit(touch)
 
-    def _emit(self, value, touch=None):
+    def _emit(self, touch):
         self._expire_touches()
-        if touch is not None and time.monotonic() >= touch.deadline:
+        if time.monotonic() >= touch.deadline:
             return
-        modifiers = set(self._latched)
-        for touch in self._touches.values():
-            if touch.key and touch.key.value in ("shift", "Control", "Alt"):
-                touch.used = True
-                if touch.key.value != "shift":
-                    modifiers.add(touch.key.value)
-        held_shift = any(t.key and t.key.value == "shift" for t in self._touches.values())
-        if value in ("BackSpace", "Return", "Tab", "Escape", "Left", "Right", "Up", "Down") and (self._shift or held_shift):
-            modifiers.add("Shift")
-        ordered = tuple(name for name in ("Control", "Alt", "Shift") if name in modifiers)
-        self._send(value, ordered)
+        key = touch.key
+        modifiers = self._modifiers()
+        if touch.repeat_latch:
+            modifiers.update(touch.repeat_latch)
+        for held in self._touches.values():
+            if held.key and held.key.value in _MODIFIERS:
+                held.used = True
         self._latched.clear()
-        if self._shift:
-            self._shift = False
-            self._last_shift = 0.0
+        # Send ordinary text through the input method, but keep the base key
+        # and a real Shift mask for shortcuts, Space and non-printing keys.
+        if key.kind == "text" and modifiers.isdisjoint(_SHORTCUTS):
+            if touch.alternatives:
+                value = touch.alternatives[touch.selected]
+                if self._upper(modifiers):
+                    value = value.upper()
+            else:
+                value = self._display(key, modifiers)
+            self._send(value, ())
+        else:
+            ordered = tuple(name for name in _SHORTCUTS if name in modifiers)
+            if "shift" in modifiers:
+                ordered += ("Shift",)
+            self._send(key.shortcut or key.value, ordered)

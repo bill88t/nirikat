@@ -3,9 +3,15 @@
 import ctypes as C
 
 
-SPECIAL = {'BackSpace': 14, 'Return': 28, 'Tab': 15, 'Escape': 1,
-           'Left': 105, 'Right': 106, 'Up': 103, 'Down': 108}
-MODIFIERS = {'Shift': 1, 'Control': 4, 'Alt': 8}  # XKB core Shift, Control, Mod1
+SPECIAL = {
+    'Escape': 1, 'BackSpace': 14, 'Tab': 15, 'Return': 28,
+    **{f'F{number}': code for number, code in enumerate(range(59, 69), 1)},
+    'F11': 87, 'F12': 88,
+    'Home': 102, 'Up': 103, 'Page_Up': 104, 'Left': 105, 'Right': 106,
+    'End': 107, 'Down': 108, 'Page_Down': 109, 'Insert': 110, 'Delete': 111,
+}
+# XKB core Shift, Control, Mod1 and Mod4.
+MODIFIERS = {'Shift': 1, 'Control': 4, 'Alt': 8, 'Super': 64}
 
 # Keep the normal evdev positions for shortcuts and physical-key consumers.
 _ROWS = (
@@ -15,6 +21,9 @@ _ROWS = (
     (43, '\\zxcvbnm,./', '|ZXCVBNM<>?'),
     (57, ' ', ' '),
 )
+# The desktop keycaps and the virtual keyboard must agree on Shift+punctuation.
+SHIFTED = {lo: hi for _, plain, shifted in _ROWS for lo, hi in zip(plain, shifted, strict=True)
+           if lo != hi and not lo.isalpha()}
 _EXTRA = ('αβγδεζηθικλμνξοπρσςτυφχψωάέήίόύώϊϋΐΰ' '·;·΄¨€£¥©®°±×÷≠≤≥…–—«»“”‘’•')
 
 
@@ -85,6 +94,7 @@ def build_keymap(extra=''):
     define(42, 'Shift_L')
     define(29, 'Control_L')
     define(56, 'Alt_L')
+    define(125, 'Super_L')
     source = f'''xkb_keymap {{
         xkb_keycodes "nirikat" {{ minimum = 8; maximum = 255; {" ".join(codes)} }};
         xkb_types "nirikat" {{ include "complete" }};
@@ -94,6 +104,7 @@ def build_keymap(extra=''):
             modifier_map Shift {{ <K42> }};
             modifier_map Control {{ <K29> }};
             modifier_map Mod1 {{ <K56> }};
+            modifier_map Mod4 {{ <K125> }};
         }};
     }};'''
     return lookup, _compile(source)

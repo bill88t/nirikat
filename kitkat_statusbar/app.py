@@ -335,7 +335,8 @@ class KitKatBar:
         self.monitors = self.bar.get_display().get_monitors()
         self.monitor_handler = self.monitors.connect("items-changed", self._monitors_changed)
         self.notification_daemon = (
-            NotificationDaemon(self._notifications_changed) if config["features"]["notifications"] else None
+            NotificationDaemon(self._notifications_changed, transient_timeout_ms=options["transient_timeout_ms"])
+            if config["features"]["notifications"] else None
         )
         self.fs_hidden = False
         self._bar_output_name = None

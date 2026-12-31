@@ -44,7 +44,7 @@ class Keyboard:
         self.monitors_handler = self.monitors.connect("items-changed", self._resize)
         self.monitor = None
         self.monitor_handler = None
-        self.view = KeyboardView(options, self._send, self.hide)
+        self.view = KeyboardView(options, self._send)
         window.set_child(self.view)
         self.input = KeyboardInput(self._activation)
 
@@ -83,9 +83,6 @@ class Keyboard:
         if active != self.active:
             self.active = active
             self._visible(active)
-
-    def hide(self) -> None:
-        self._visible(False)
 
     def _visible(self, visible: bool) -> None:
         if visible == self.window.get_visible():

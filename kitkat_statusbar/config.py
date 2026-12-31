@@ -45,7 +45,10 @@ DEFAULT_CONFIG = {
         "long_press_ms": 400, "repeat_delay_ms": 450, "repeat_interval_ms": 50,
         "double_tap_ms": 300, "terminal_row": False,
     },
-    "notifications": {"dismiss_animation_ms": 200, "ticker_ms": 2600, "ticker_animation_ms": 180},
+    "notifications": {
+        "dismiss_animation_ms": 200, "ticker_ms": 2600, "ticker_animation_ms": 180,
+        "transient_timeout_ms": 10000,
+    },
 }
 
 
@@ -108,6 +111,9 @@ def load_config(path: str | Path) -> dict:
     for key in ("key_preview", "terminal_row"):
         if type(keyboard[key]) is not bool:
             raise ValueError(f"keyboard.{key} must be a boolean")
+    timeout = config["notifications"]["transient_timeout_ms"]
+    if type(timeout) is not int or not 1 <= timeout <= 2**31 - 1:
+        raise ValueError("notifications.transient_timeout_ms must be a positive millisecond integer")
     for key in ("ticker_ms", "ticker_animation_ms"):
         duration = config["notifications"][key]
         if type(duration) is not int or not 0 <= duration <= 2**31 - 1:

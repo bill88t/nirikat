@@ -73,6 +73,7 @@ class Notification:
     actions: tuple[tuple[str, str], ...]
     received: datetime
     desktop_entry: str = ""
+    resident: bool = False
 
 
 def _icon_from_string(value):
@@ -144,9 +145,11 @@ def notification_gicons(item: Notification, *, prefer_image: bool = False):
 
 
 class NotificationDaemon:
-    def __init__(self, changed):
+    def __init__(self, changed, *, transient_timeout_ms: int):
         self.changed = changed
+        self.transient_timeout_ms = transient_timeout_ms
         self.items: dict[int, Notification] = {}
+        self._expiry_sources: dict[int, int] = {}
         self.ids = count(1)
         self.bus = None
         self.registration = 0
@@ -184,44 +187,75 @@ class NotificationDaemon:
             case "GetServerInformation":
                 invocation.return_value(GLib.Variant("(ssss)", ("NiriKat", "NiriKat", "unknown", "1.2")))
             case "Notify":
-                app, replaces, icon, summary, body, actions, hints, _timeout = parameters.unpack()
+                app, replaces, icon, summary, body, actions, hints, timeout = parameters.unpack()
                 identifier = replaces if replaces in self.items else next(self.ids)
                 image = hints.get("image-path", hints.get("image_path", ""))
                 desktop_entry = _desktop_entry_id(hints.get("desktop-entry", ""))
-                self.items[identifier] = Notification(
+                item = Notification(
                     identifier, app[:256], icon[:1024], summary[:1024],
                     unescape(re.sub(r"</?(?:b|i|u|a)(?:\s[^>]*)?>", "", body))[:8192],
                     image[:1024] if isinstance(image, str) else "",
                     tuple(zip(actions[::2], actions[1::2]))[:8], datetime.now(), desktop_entry,
+                    resident=hints.get("resident") is True,
                 )
+                if item.resident or hints.get("urgency") == 2:  # Critical notifications stay until closed.
+                    timeout = 0
+                elif timeout == -1 and hints.get("transient") is True:
+                    timeout = self.transient_timeout_ms
+                self._cancel_expiry(identifier)
+                self.items[identifier] = item
                 invocation.return_value(GLib.Variant("(u)", (identifier,)))
-                # Reply first, rebuild later - returning inside dispatch
-                # lets the sender's next call hang until relayout ends.
-                GLib.idle_add(self._deferred_changed, identifier)
+                GLib.idle_add(self._deferred_changed, item, timeout)
             case "CloseNotification":
+                identifier, = parameters.unpack()
+                # Invalidate the ID now; only the GTK refresh can wait until idle.
+                if not self._remove(identifier, reason=3):
+                    invocation.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "")
+                    return
                 invocation.return_value(None)
-                GLib.idle_add(self._deferred_dismiss, parameters.unpack()[0])
+                GLib.idle_add(self._deferred_changed, None)
 
     def _control_call(self, _bus, _sender, _path, _interface, _method, _parameters, invocation):
         invocation.return_value(None)
         # Snapshot existing cards; don't dismiss later arrivals or replacements.
         GLib.idle_add(self.dismiss_all, tuple(self.items.values()))
 
-    def _deferred_dismiss(self, identifier):
-        self.dismiss(identifier, reason=3)
+    def _deferred_changed(self, item: Notification | None, timeout: int = 0) -> bool:
+        if not self.available:
+            return GLib.SOURCE_REMOVE
+        if item is None:
+            self.changed(None)
+        elif self.items.get(item.id) is item:
+            # A replacement can reuse the ID before the first display callback.
+            if timeout > 0:
+                self._expiry_sources[item.id] = GLib.timeout_add(timeout, self._expire, item)
+            self.changed(item.id)
         return GLib.SOURCE_REMOVE
 
-    def _deferred_changed(self, identifier):
-        self.changed(identifier)
+    def _cancel_expiry(self, identifier: int) -> None:
+        source = self._expiry_sources.pop(identifier, None)
+        if source is not None:
+            GLib.source_remove(source)
+
+    def _expire(self, item: Notification) -> bool:
+        if self.items.get(item.id) is item:
+            self._expiry_sources.pop(item.id, None)
+            self.dismiss(item.id, reason=1)
         return GLib.SOURCE_REMOVE
 
     def _signal(self, name, parameters):
         if self.available:
             self.bus.emit_signal(None, PATH, NAME, name, parameters)
 
+    def _remove(self, identifier: int, reason: int) -> bool:
+        if self.items.pop(identifier, None) is None:
+            return False
+        self._cancel_expiry(identifier)
+        self._signal("NotificationClosed", GLib.Variant("(uu)", (identifier, reason)))
+        return True
+
     def dismiss(self, identifier: int, reason: int = 2) -> None:
-        if self.items.pop(identifier, None) is not None:
-            self._signal("NotificationClosed", GLib.Variant("(uu)", (identifier, reason)))
+        if self._remove(identifier, reason):
             self.changed(None)
 
     def dismiss_all(self, items: tuple[Notification, ...] | None = None) -> bool:
@@ -230,8 +264,7 @@ class NotificationDaemon:
         closed = False
         for item in items:
             if self.items.get(item.id) is item:
-                del self.items[item.id]
-                self._signal("NotificationClosed", GLib.Variant("(uu)", (item.id, 2)))
+                self._remove(item.id, reason=2)
                 closed = True
         if closed:
             self.changed(None)
@@ -241,9 +274,13 @@ class NotificationDaemon:
         item = self.items.get(identifier)
         if item and any(key == action for key, _ in item.actions):
             self._signal("ActionInvoked", GLib.Variant("(us)", (identifier, action)))
-            self.dismiss(identifier)
+            if not item.resident:
+                self.dismiss(identifier)
 
     def close(self) -> None:
+        for source in self._expiry_sources.values():
+            GLib.source_remove(source)
+        self._expiry_sources.clear()
         if self.bus is not None and self.control_registration:
             self.bus.unregister_object(self.control_registration)
             self.control_registration = 0
