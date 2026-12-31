@@ -103,8 +103,8 @@ label = "▣"
 command = ["niri", "msg", "action", "toggle-overview"]
 
 [keyboard]
-height = 300
-landscape_height = 230
+height = 336
+landscape_height = 264
 max_height_percent = 45
 layouts = ["en", "el"]
 font = "Roboto"

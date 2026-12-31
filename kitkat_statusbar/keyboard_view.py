@@ -49,6 +49,7 @@ class KeyboardView(Gtk.Widget):
         self._purpose = "normal"
         self._mode = "letters"
         self._caps = False
+        self._pending_mark = ""
         self._last_shift = 0.0
         self._latched = set()
         self._touches = {}
@@ -80,6 +81,7 @@ class KeyboardView(Gtk.Widget):
             self._cancel_timers(touch)
         self._touches.clear()
         self._latched.clear()
+        self._pending_mark = ""
         self._last_shift = 0.0
         self.queue_draw()
 
@@ -189,15 +191,21 @@ class KeyboardView(Gtk.Widget):
     def _upper(self, modifiers):
         return ("shift" in modifiers) != (self._caps and modifiers.isdisjoint(_SHORTCUTS))
 
-    def _display(self, key, modifiers=None):
+    def _display(self, key, modifiers=None, alternative=None):
         if key.kind != "text" or self._mode != "letters":
             return key.label
         if modifiers is None:
             modifiers = self._modifiers()
-        label = key.shortcut if key.shortcut and not modifiers.isdisjoint(_SHORTCUTS) else key.label
+        label = alternative or key.label
+        if key.shortcut and not modifiers.isdisjoint(_SHORTCUTS):
+            label = key.shortcut
         if "shift" in modifiers and label in keyboard_layouts.SHIFT_SYMBOLS:
             return keyboard_layouts.SHIFT_SYMBOLS[label]
-        return label.upper() if self._upper(modifiers) else label
+        if self._upper(modifiers):
+            label = label.upper()
+        if self._pending_mark and modifiers.isdisjoint(_SHORTCUTS):
+            label = label.translate(keyboard_layouts.GREEK_MARKS[self._pending_mark])
+        return label
 
     def do_snapshot(self, snapshot):
         width, height = self.get_allocated_width(), self.get_allocated_height()
@@ -205,9 +213,10 @@ class KeyboardView(Gtk.Widget):
         pressed = [t.key for t in self._touches.values() if t.key]
         repeating = {name for t in self._touches.values() for name in (t.repeat_latch or ())}
         modifiers = self._modifiers()
+        marking = bool(self._pending_mark) and modifiers.isdisjoint(_SHORTCUTS)
         for key, _x, _y, _w, _h, x, y, w, h in self._geometry():
             active = (any(key is item for item in pressed) or key.value in self._latched or key.value in repeating
-                      or (key.value == "caps" and self._caps))
+                      or (key.value == "caps" and self._caps) or (key.value == "΄" and marking))
             self._box(snapshot, "accent" if active else "key_background" if key.kind == "text" else "modifier_background", x, y, w, h)
             size = min(float(self.options["font_size"]), h * 0.55)
             if len(key.label) > 1 and key.kind == "action":
@@ -254,11 +263,10 @@ class KeyboardView(Gtk.Widget):
         if not rect:
             return
         x, y, cell, height = rect
-        upper = self._upper(self._modifiers())
+        modifiers = self._modifiers()
         for index, value in enumerate(touch.alternatives):
             self._box(snapshot, "accent" if index == touch.selected else "modifier_background", x + index * cell, y, cell, height)
-            if upper:
-                value = value.upper()
+            value = self._display(touch.key, modifiers, value)
             self._label(snapshot, value, x + index * cell, y, cell, height,
                         min(float(self.options["font_size"]), height * .55))
 
@@ -315,6 +323,8 @@ class KeyboardView(Gtk.Widget):
 
     def _arm(self, sequence, touch):
         key = touch.key
+        if key.value == "BackSpace" and self._pending_mark and self._modifiers().isdisjoint(_SHORTCUTS):
+            return  # Cancelling an accent must not start deleting text on repeat.
         if key.alternatives and self._modifiers().isdisjoint(_SHORTCUTS):
             touch.action_timer = GLib.timeout_add(max(1, int(self.options["long_press_ms"])), self._long_press, sequence, touch)
         elif key.value in ("BackSpace", "Delete", "Left", "Right", "Up", "Down", "Page_Up", "Page_Down"):
@@ -440,18 +450,26 @@ class KeyboardView(Gtk.Widget):
             if held.key and held.key.value in _MODIFIERS:
                 held.used = True
         self._latched.clear()
-        # Send ordinary text through the input method, but keep the base key
-        # and a real Shift mask for shortcuts, Space and non-printing keys.
+        # Compose locally so the IM and virtual keyboard receive the same text.
         if key.kind == "text" and modifiers.isdisjoint(_SHORTCUTS):
-            if touch.alternatives:
-                value = touch.alternatives[touch.selected]
-                if self._upper(modifiers):
-                    value = value.upper()
-            else:
-                value = self._display(key, modifiers)
+            alternative = touch.alternatives[touch.selected] if touch.alternatives else None
+            value = self._display(key, modifiers, alternative)
+            if key.value == "΄" and value != self._pending_mark:
+                self._pending_mark = "΅" if self._pending_mark else value
+                return
+            self._pending_mark = ""
             self._send(value, ())
-        else:
-            ordered = tuple(name for name in _SHORTCUTS if name in modifiers)
-            if "shift" in modifiers:
-                ordered += ("Shift",)
-            self._send(key.shortcut or key.value, ordered)
+            return
+
+        mark, self._pending_mark = self._pending_mark, ""
+        if mark and modifiers.isdisjoint(_SHORTCUTS):
+            if key.value in ("BackSpace", "Escape"):
+                return
+            if key.kind == "space":
+                self._send(mark, ())
+                return
+        # Keep a real Shift mask for shortcuts, Space and non-printing keys.
+        ordered = tuple(name for name in _SHORTCUTS if name in modifiers)
+        if "shift" in modifiers:
+            ordered += ("Shift",)
+        self._send(key.shortcut or key.value, ordered)

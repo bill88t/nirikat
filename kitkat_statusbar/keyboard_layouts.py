@@ -41,6 +41,13 @@ LETTERS = {
 }
 SHIFT_SYMBOLS = {**SHIFTED, "΄": "¨"}
 
+# Tonos, dialytika and their combination. Non-vowels pass through unchanged.
+GREEK_MARKS = {
+    "΄": str.maketrans("αεηιουωΑΕΗΙΟΥΩϊϋ", "άέήίόύώΆΈΉΊΌΎΏΐΰ"),
+    "¨": str.maketrans("ιυΙΥίύ", "ϊϋΪΫΐΰ"),
+    "΅": str.maketrans({"ι": "ΐ", "υ": "ΰ", "Ι": "Ϊ\u0301", "Υ": "Ϋ\u0301"}),
+}
+
 
 def _letters(language, row):
     # Keep shortcuts on the same physical QWERTY positions in either language.
@@ -66,7 +73,7 @@ def rows(language, mode, purpose, terminal_row=False):
     """Return independently weighted rows of Key instances."""
     language = language if language in LETTERS else "en"
     functions = [action("Esc", "Escape"), *[action(f"F{i}", f"F{i}") for i in range(1, 13)],
-                 action("Ins", "Insert", 1.5), action("Del", "Delete", 1.5)]
+                 action("PrtScr", "Print", 1.5), action("Del", "Delete", 1.5)]
     bottom = _bottom(language, purpose, mode == "letters")
     if mode == "letters":
         # Sixteen units per row: stagger the letters, keep the navigation

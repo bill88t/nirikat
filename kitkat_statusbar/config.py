@@ -37,7 +37,7 @@ DEFAULT_CONFIG = {
     ], "height": 44, "tap_animation_ms": 300,
                    "menu_command": ["~/git/dotfiles/special_fuzzel"]},
     "keyboard": {
-        "height": 300, "landscape_height": 230, "max_height_percent": 45,
+        "height": 336, "landscape_height": 264, "max_height_percent": 45,
         "layouts": ["en", "el"], "font": "Roboto", "font_size": 24, "key_gap": 4,
         "background": "#000000", "key_background": "#222222",
         "modifier_background": "#161616", "foreground": "#ffffff",

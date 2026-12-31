@@ -6,9 +6,9 @@ import ctypes as C
 SPECIAL = {
     'Escape': 1, 'BackSpace': 14, 'Tab': 15, 'Return': 28,
     **{f'F{number}': code for number, code in enumerate(range(59, 69), 1)},
-    'F11': 87, 'F12': 88,
+    'F11': 87, 'F12': 88, 'Print': 99,
     'Home': 102, 'Up': 103, 'Page_Up': 104, 'Left': 105, 'Right': 106,
-    'End': 107, 'Down': 108, 'Page_Down': 109, 'Insert': 110, 'Delete': 111,
+    'End': 107, 'Down': 108, 'Page_Down': 109, 'Delete': 111,
 }
 # XKB core Shift, Control, Mod1 and Mod4.
 MODIFIERS = {'Shift': 1, 'Control': 4, 'Alt': 8, 'Super': 64}
