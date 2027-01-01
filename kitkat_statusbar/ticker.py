@@ -92,8 +92,7 @@ class NotificationTicker(Gtk.Widget):
         self._offset = 0.0
         if self._target is not None:
             self._panes.append((self._target, 1.0))
-        if (self.slide_ms > 0 and self.get_mapped()
-                and self.get_settings().get_property("gtk-enable-animations")):
+        if self.slide_ms > 0 and self.get_mapped():
             self._started_us = GLib.get_monotonic_time()
             self._tick = self.add_tick_callback(self._animate)
             self.queue_draw()
