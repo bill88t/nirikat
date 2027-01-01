@@ -177,18 +177,16 @@ def split_item_address(address: str) -> tuple[str, str]:
     return bus_name, "/" + object_path
 
 
-class StatusNotifierTray(Gtk.Box):
-    """Display named SNI icons and forward primary/context activations."""
-
-    __gsignals__ = {"items-changed": (GObject.SignalFlags.RUN_FIRST, None, ())}
+class StatusNotifierHost:
+    """One watcher and one proxy per item, shared by every output."""
 
     def __init__(self) -> None:
-        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         self.connection = None
         self.watcher = None
         self.watcher_service = None
         self.properties = None
-        self.items: dict[str, Gtk.Widget] = {}
+        self.items: dict[str, Gio.DBusProxy] = {}
+        self.trays: set[StatusNotifierTray] = set()
         self._pending: dict[str, Gio.Cancellable] = {}
         self._stopped = False
         self._host_name = None
@@ -315,42 +313,22 @@ class StatusNotifierTray(Gtk.Box):
             return
         self._pending.pop(address)
         logger.debug("created SNI proxy for %s", address)
-
-        image = Gtk.Image()
-        image.set_pixel_size(16)
-        button = Gtk.Button()
-        button.add_css_class("flat")
-        button.set_child(image)
-        button.tray_image = image
-        button.tray_proxy = proxy
-        button.tray_refresh_serial = 0
-        button.tray_proxy_handlers = [proxy.connect("g-signal", self._item_signal, address),
-                                      proxy.connect("g-properties-changed", self._item_properties_changed, address)]
-        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
-        button.tray_theme = theme
-        button.tray_theme_handler = theme.connect("changed", self._theme_changed, address)
-        self._menu_for_item(button, proxy)
-        button.connect("clicked", self._primary_activate, proxy)
-        gesture = Gtk.GestureClick.new()
-        gesture.set_button(3)
-        gesture.connect("pressed", self._secondary_activate)
-        button.add_controller(gesture)
-        self.items[address] = button
-        self._render_item(button, proxy)
-        self.append(button)
-        self.emit("items-changed")
-        logger.debug("tray item widget ready: %s", address)
+        self.items[address] = proxy
+        proxy.tray_refresh_serial = 0
+        proxy.tray_handlers = [proxy.connect("g-signal", self._item_signal, address),
+                               proxy.connect("g-properties-changed", self._item_properties_changed, address)]
+        for tray in self.trays:
+            tray.add_item(address, proxy)
 
     def _item_signal(self, proxy, _sender, signal, _parameters, address: str) -> None:
         if signal not in {"NewIcon", "NewToolTip", "NewTitle", "NewStatus", "NewAttentionIcon", "NewMenu"}:
             return
-        button = self.items.get(address)
-        if button is None or button.tray_proxy is not proxy or self.connection is None:
+        if self.items.get(address) is not proxy or self.connection is None:
             return
         # SNI signals do not carry the new properties and need not be accompanied
         # by PropertiesChanged. Fetch them without blocking the GTK main loop.
-        button.tray_refresh_serial += 1
-        serial = button.tray_refresh_serial
+        proxy.tray_refresh_serial += 1
+        serial = proxy.tray_refresh_serial
         self.connection.call(
             proxy.get_name(), proxy.get_object_path(), "org.freedesktop.DBus.Properties", "GetAll",
             GLib.Variant("(s)", ("org.kde.StatusNotifierItem",)), GLib.VariantType.new("(a{sv})"),
@@ -364,25 +342,94 @@ class StatusNotifierTray(Gtk.Box):
         except GLib.Error as error:
             logger.debug("could not refresh tray item %s: %s", address, error)
             return
-        button = self.items.get(address)
-        if button is None or button.tray_proxy is not proxy or button.tray_refresh_serial != serial:
+        if self.items.get(address) is not proxy or proxy.tray_refresh_serial != serial:
             return
         for name in ("IconName", "IconPixmap", "IconThemePath", "ToolTip", "Title", "Status",
                      "AttentionIconName", "AttentionIconPixmap", "Menu", "ItemIsMenu"):
             proxy.set_cached_property(name, properties.lookup_value(name, None))
-        self._render_item(button, proxy)
+        for tray in self.trays:
+            tray.refresh_item(address)
 
     def _item_properties_changed(self, proxy, _changed, _invalidated, address: str) -> None:
-        button = self.items.get(address)
-        if button is not None and button.tray_proxy is proxy:
-            self._render_item(button, proxy)
+        if self.items.get(address) is proxy:
+            for tray in self.trays:
+                tray.refresh_item(address)
             # Refetch invalidated properties too, and supersede any older reply.
             self._item_signal(proxy, None, "NewIcon", None, address)
 
-    def _theme_changed(self, _theme, address: str) -> None:
-        button = self.items.get(address)
-        if button is not None:
-            self._render_item(button, button.tray_proxy)
+    def _remove_item(self, address: str) -> None:
+        cancellable = self._pending.pop(address, None)
+        if cancellable is not None:
+            cancellable.cancel()
+        proxy = self.items.pop(address, None)
+        if proxy is not None:
+            for handler in proxy.tray_handlers:
+                proxy.disconnect(handler)
+            for tray in self.trays:
+                tray.remove_item(address)
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        for address in list(self._pending):
+            self._remove_item(address)
+        for address in list(self.items):
+            self._remove_item(address)
+        if self.watcher_service is not None:
+            self.watcher_service.stop()
+        if self.watcher is not None and self._watcher_handler:
+            self.watcher.disconnect(self._watcher_handler)
+            self._watcher_handler = 0
+        if self.connection is not None and self._host_name:
+            self.connection.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                 "ReleaseName", GLib.Variant("(s)", (self._host_name,)),
+                                 Gio.DBusCallFlags.NONE, 1500, None, None, None)
+        self.watcher = self.properties = self.watcher_service = self.connection = None
+
+
+class StatusNotifierTray(Gtk.Box):
+    """Output-local buttons and menus for a shared tray host."""
+
+    __gsignals__ = {"items-changed": (GObject.SignalFlags.RUN_FIRST, None, ())}
+
+    def __init__(self, host: StatusNotifierHost) -> None:
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.host = host
+        self.items: dict[str, Gtk.Button] = {}
+        self.theme = Gtk.IconTheme.get_for_display(self.get_display())
+        self.theme_handler = self.theme.connect("changed", self._theme_changed)
+        host.trays.add(self)
+        for address, proxy in host.items.items():
+            self.add_item(address, proxy)
+
+    def add_item(self, address: str, proxy: Gio.DBusProxy) -> None:
+        image = Gtk.Image()
+        image.set_pixel_size(16)
+        button = Gtk.Button()
+        button.add_css_class("flat")
+        button.set_child(image)
+        button.tray_image = image
+        button.tray_proxy = proxy
+        self._menu_for_item(button, proxy)
+        button.connect("clicked", self._primary_activate, proxy)
+        gesture = Gtk.GestureClick.new()
+        gesture.set_button(3)
+        gesture.connect("pressed", self._secondary_activate)
+        button.add_controller(gesture)
+        self.items[address] = button
+        self._render_item(button, proxy)
+        self.append(button)
+        self.emit("items-changed")
+        logger.debug("tray item widget ready: %s", address)
+
+    def _theme_changed(self, _theme) -> None:
+        for address in self.items:
+            self.refresh_item(address)
+
+    def refresh_item(self, address: str) -> None:
+        button = self.items[address]
+        self._render_item(button, button.tray_proxy)
 
     @staticmethod
     def _render_item(button: Gtk.Button, proxy: Gio.DBusProxy) -> None:
@@ -481,36 +528,16 @@ class StatusNotifierTray(Gtk.Box):
         else:
             self._activate(button, proxy, "ContextMenu")
 
-    def _remove_item(self, address: str) -> None:
-        cancellable = self._pending.pop(address, None)
-        if cancellable is not None:
-            cancellable.cancel()
-        button = self.items.pop(address, None)
-        if button is not None:
-            menu = getattr(button, "tray_menu", None)
-            if menu is not None:
-                menu.stop()
-            button.tray_theme.disconnect(button.tray_theme_handler)
-            for handler in button.tray_proxy_handlers:
-                button.tray_proxy.disconnect(handler)
-            self.remove(button)
-            self.emit("items-changed")
+    def remove_item(self, address: str) -> None:
+        button = self.items.pop(address)
+        menu = getattr(button, "tray_menu", None)
+        if menu is not None:
+            menu.stop()
+        self.remove(button)
+        self.emit("items-changed")
 
     def stop(self) -> None:
-        if self._stopped:
-            return
-        self._stopped = True
-        for address in list(self._pending):
-            self._remove_item(address)
+        self.host.trays.remove(self)
+        self.theme.disconnect(self.theme_handler)
         for address in list(self.items):
-            self._remove_item(address)
-        if self.watcher_service is not None:
-            self.watcher_service.stop()
-        if self.watcher is not None and self._watcher_handler:
-            self.watcher.disconnect(self._watcher_handler)
-            self._watcher_handler = 0
-        if self.connection is not None and self._host_name:
-            self.connection.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                                 "ReleaseName", GLib.Variant("(s)", (self._host_name,)),
-                                 Gio.DBusCallFlags.NONE, 1500, None, None, None)
-        self.watcher = self.properties = self.watcher_service = self.connection = None
+            self.remove_item(address)

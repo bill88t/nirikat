@@ -1,7 +1,7 @@
-"""Niri IPC event stream: tracks whether the focused window is fullscreen.
+"""Niri IPC event stream: track the active workspace on each output.
 
 Connects to $NIRI_SOCKET and keeps an EventStream connection open. State is
-maintained incrementally from the stream events, so there is no polling. The
+maintained incrementally, with a periodic window-list resync. The
 compositor IPC does not expose a fullscreen flag, so fullscreen is inferred:
 a fullscreen window's tile covers the whole logical size of its output.
 """
@@ -19,7 +19,6 @@ from gi.repository import GLib
 _IGNORED_EVENTS = frozenset(
     {
         "WorkspaceUrgencyChanged",
-        "WorkspaceActiveWindowChanged",
         "WindowFocusTimestampChanged",
         "WindowUrgencyChanged",
         "KeyboardLayoutsChanged",
@@ -37,15 +36,15 @@ _SIZE_SLACK = 1.0
 
 
 class NiriFullscreenMonitor:
-    """Calls back with True/False as the focused window becomes fullscreen."""
+    """Notify the bar when per-output fullscreen or empty state changes."""
 
-    def __init__(self, callback, empty_callback=None, output_callback=None, layout_callback=None) -> None:
+    def __init__(self, callback, layout_callback=None) -> None:
         self._layout_callback = layout_callback
         self._layout_names = []
         self._callback = callback
-        self._empty_callback = empty_callback
-        self._output_callback = output_callback
-        self._empty = None
+        self.empty_outputs: set[str] = set()
+        self.fullscreen_outputs: set[str] = set()
+        self._output_request = 0
         self._have_windows = False
         self._have_workspaces = False
         self.output_geometries = {}
@@ -56,7 +55,6 @@ class NiriFullscreenMonitor:
         self.workspaces: dict[int, dict] = {}
         # Output name -> (logical width, logical height)
         self.output_sizes: dict[str, tuple[float, float]] = {}
-        self._fullscreen = False
         if not self._connect():
             return
         self._watch = GLib.io_add_watch(
@@ -164,6 +162,10 @@ class NiriFullscreenMonitor:
                 for ws in self.workspaces.values():
                     if ws.get("output") == workspace.get("output"):
                         ws["is_active"] = ws["id"] == workspace["id"]
+        elif name == "WorkspaceActiveWindowChanged":
+            workspace = self.workspaces.get(payload["workspace_id"])
+            if workspace is not None:
+                workspace["active_window_id"] = payload["active_window_id"]
         elif name == "WindowsChanged":
             self.windows = {win["id"]: win for win in payload["windows"]}
             self._have_windows = True
@@ -235,10 +237,13 @@ class NiriFullscreenMonitor:
 
     def refresh_outputs(self) -> None:
         """Fetch output logical sizes on a thread; idle_adds the update."""
+        # A burst of hotplug events can finish its probes out of order.
+        self._output_request += 1
+        request = self._output_request
 
         def worker() -> None:
             outputs = self._fetch_output_sizes()
-            GLib.idle_add(self._apply_output_sizes, outputs)
+            GLib.idle_add(self._apply_output_sizes, request, outputs)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -270,38 +275,37 @@ class NiriFullscreenMonitor:
                 geometries[output["name"]] = (logical["x"], logical["y"], logical["width"], logical["height"])
         return sizes, geometries
 
-    def _apply_output_sizes(self, outputs) -> bool:
-        if outputs:
+    def _apply_output_sizes(self, request, outputs) -> bool:
+        if request == self._output_request and outputs is not None:
             self.output_sizes, self.output_geometries = outputs
-        self._recompute()
+            self._recompute(outputs_changed=True)
         return False  # GLib.idle_add one-shot
 
-    def _recompute(self) -> None:
-        if self._empty_callback and self._output_callback and self._have_windows and self._have_workspaces:
-            output = self._output_callback(self.output_geometries)
-            workspace = next((ws for ws in self.workspaces.values()
-                              if output is not None and ws.get("output") == output and ws.get("is_active")), None)
-            logging.getLogger(__name__).debug(
-                "empty-workspace: output=%s geometries=%s active_workspace=%s window_workspaces=%s",
-                output, self.output_geometries, workspace,
-                [window.get("workspace_id") for window in self.windows.values()],
-            )
-            if workspace is not None:
-                empty = not any(w.get("workspace_id") == workspace["id"] for w in self.windows.values())
-                if empty != self._empty:
-                    self._empty = empty
-                    GLib.idle_add(self._empty_callback, empty)
-        fullscreen = False
+    def _recompute(self, *, outputs_changed: bool = False) -> None:
+        if not self._have_windows or not self._have_workspaces:
+            return
+        occupied = {w.get("workspace_id") for w in self.windows.values()}
         focused = next((w for w in self.windows.values() if w.get("is_focused")), None)
-        if focused is not None:
-            workspace = self.workspaces.get(focused.get("workspace_id"))
-            output_name = workspace.get("output") if workspace else None
-            size = self.output_sizes.get(output_name)
-            layout = focused.get("layout") or {}
+        empty, fullscreen = set(), set()
+        for workspace in self.workspaces.values():
+            output = workspace.get("output")
+            if not output or not workspace.get("is_active"):
+                continue
+            if workspace["id"] not in occupied:
+                empty.add(output)
+                continue
+            # Only one window has global focus, but each visible workspace
+            # keeps its own active window when focus moves between monitors.
+            window = self.windows.get(workspace.get("active_window_id")) or focused
+            size = self.output_sizes.get(output)
+            if not size or not window or window.get("workspace_id") != workspace["id"]:
+                continue
+            layout = window.get("layout") or {}
             tile_w, tile_h = layout.get("tile_size", (0.0, 0.0))
-            if size is not None:
-                width, height = size
-                fullscreen = tile_w >= width - _SIZE_SLACK and tile_h >= height - _SIZE_SLACK
-        if fullscreen != self._fullscreen:
-            self._fullscreen = fullscreen
-            GLib.idle_add(self._callback, fullscreen)
+            width, height = size
+            if tile_w >= width - _SIZE_SLACK and tile_h >= height - _SIZE_SLACK:
+                fullscreen.add(output)
+        if outputs_changed or empty != self.empty_outputs or fullscreen != self.fullscreen_outputs:
+            self.empty_outputs, self.fullscreen_outputs = empty, fullscreen
+            logging.getLogger(__name__).debug("outputs: empty=%s fullscreen=%s", empty, fullscreen)
+            GLib.idle_add(self._callback)
