@@ -1114,11 +1114,17 @@ class KitKatBar:
         logging.getLogger(__name__).debug("notification layout %s: %s", label, rows)
         return GLib.SOURCE_REMOVE
 
+    def _update_clear_button(self) -> None:
+        daemon = self.notification_daemon
+        has_items = daemon is not None and bool(daemon.items)
+        self.clear_button.set_sensitive(has_items)
+        self.clear_button.set_visible(has_items and self.pages.get_visible_child_name() == "notifications")
+
     def _notifications_changed(self, identifier: int | None) -> None:
         daemon = self.notification_daemon
         if daemon is None:
             return
-        self.clear_button.set_sensitive(bool(daemon.items))
+        self._update_clear_button()
         for bar in self.bars.values():
             bar.update_notifications(identifier)
         items = list(reversed(daemon.items.values()))
@@ -1790,7 +1796,7 @@ class KitKatBar:
     def _set_page(self, name: str) -> None:
         self.pages.set_visible_child_name(name)
         is_settings = name == "settings"
-        self.clear_button.set_visible(not is_settings)
+        self._update_clear_button()
         self.mode_icon.settings = is_settings
         self.mode_icon.queue_draw()
         self.mode_button.set_tooltip_text("Notifications" if is_settings else "Quick Settings")

@@ -118,7 +118,11 @@ def notification_gicons(item: Notification, *, prefer_image: bool = False):
 
     desktop_id = item.desktop_entry
     if desktop_id and _DesktopAppInfo is not None:
-        info = _DesktopAppInfo.new(desktop_id)
+        try:
+            info = _DesktopAppInfo.new(desktop_id)
+        except TypeError:
+            # PyGObject raises for a NULL constructor result when the entry is missing.
+            info = None
         if info is not None:
             icon = info.get_icon()
             if icon is not None:
